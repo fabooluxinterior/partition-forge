@@ -1,0 +1,1 @@
+import{t}from"./engine.worker-vtFK6WO5.js";var e=/* @__PURE__ */ t(((t,e)=>{e.exports={}}));export default e();
