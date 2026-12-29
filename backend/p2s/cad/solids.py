@@ -1,0 +1,174 @@
+"""Parametric component -> exact B-rep solid (OpenCascade through build123d)."""
+import json
+import math
+from collections import OrderedDict
+import numpy as np
+from build123d import (Axis, Edge, Face, Location, Plane, Pos, Solid, Vector, Wire)
+from ..vision.curves import sample, arc_angles, points
+
+BIG = 5000.0
+_cache = OrderedDict()
+
+
+def _v(p, z=0.0):
+    return Vector(float(p[0]), float(p[1]), z)
+
+
+def _edge(pr, z=0.0):
+    if pr["t"] == "L":
+        return Edge.make_line(_v(pr["p"][0], z), _v(pr["p"][1], z))
+    if pr["t"] == "A":
+        return Edge.make_three_point_arc(*[_v(p, z) for p in pr["p"]])
+    if pr["t"] == "C":
+        return Edge.make_circle(pr["r"], Plane(_v(pr["c"], z)))
+    return Edge.make_spline([_v(p, z) for p in pr["p"]])
+
+
+def wire(path, z=0.0):
+    return Wire([_edge(p, z) for p in path])
+
+
+def _slab(outer, inner, z0, z1):
+    return Solid.extrude(Face(wire(outer, z0), [wire(h, z0) for h in inner]), Vector(0, 0, z1 - z0))
+
+
+def _band_loops(path, half):
+    """Outline of a bar of half-width `half` around its centreline."""
+    p = path[0]
+    if p["t"] == "C":
+        return [{**p, "r": p["r"] + half}], ([[{**p, "r": p["r"] - half}]] if p["r"] > half else [])
+    if p["t"] == "L":
+        a, b = np.array(p["p"], float)
+        u = (b - a) / np.linalg.norm(b - a)
+        n = np.array([-u[1], u[0]]) * half
+        q = [a + n, b + n, b - n, a - n]
+        return [{"t": "L", "p": [q[i], q[(i + 1) % 4]]} for i in range(4)], []
+    if p["t"] == "A":
+        o, r, a0, sw = arc_angles(p["p"])
+        f = lambda R, t: o + R * np.array([math.cos(a0 + sw * t), math.sin(a0 + sw * t)])
+        i, e = max(r - half, 1e-3), r + half
+        return [{"t": "A", "p": [f(e, 0), f(e, .5), f(e, 1)]}, {"t": "L", "p": [f(e, 1), f(i, 1)]},
+                {"t": "A", "p": [f(i, 1), f(i, .5), f(i, 0)]}, {"t": "L", "p": [f(i, 0), f(e, 0)]}], []
+    s = sample(p, .05)
+    d = np.gradient(s, axis=0)
+    d /= np.linalg.norm(d, axis=1, keepdims=True)
+    n = np.c_[-d[:, 1], d[:, 0]] * half
+    k = np.linspace(0, len(s) - 1, min(len(s), max(12, 3 * len(p["p"])))).round().astype(int)
+    A, B = (s + n)[k], (s - n)[k][::-1]
+    return [{"t": "S", "p": A}, {"t": "L", "p": [A[-1], B[0]]}, {"t": "S", "p": B}, {"t": "L", "p": [B[-1], A[0]]}], []
+
+
+def _pipe(path, r):
+    p = path[0]
+    if p["t"] == "C":
+        return Solid.make_torus(p["r"], r, Plane(_v(p["c"])))
+    s = sample(p, .05)
+    d = s[1] - s[0]
+    if p["t"] == "A":
+        o, R, a0, sw = arc_angles(p["p"])
+        d = np.array([-math.sin(a0), math.cos(a0)]) * np.sign(sw)
+        f = Face(Wire([Edge.make_circle(r, Plane(_v(s[0]), z_dir=_v(d)))]))
+        return Solid.revolve(f, abs(math.degrees(sw)), Axis(_v(o), (0, 0, 1 if sw > 0 else -1)))
+    f = Face(Wire([Edge.make_circle(r, Plane(_v(s[0]), z_dir=_v(d)))]))
+    if p["t"] == "L":
+        return Solid.extrude(f, _v(s[-1] - s[0]))
+    return Solid.sweep(f, wire(path))
+
+
+def _longer(path, d):
+    a, b = np.array(path[0]["p"], float)
+    u = (b - a) / np.linalg.norm(b - a) * d
+    return [{"t": "L", "p": [a - u, b + u]}]
+
+
+def _raw(c, envelope=0):
+    """Untrimmed member. envelope>0 gives the solid that a neighbour of that width must stop at."""
+    s, path = c["section"], c["path"]
+    if envelope and path[0]["t"] == "L":                      # a hair past the corner, so no sliver is left
+        path = _longer(path, envelope / 2 + 1)
+    w, d, t = s["width"], s["depth"], s.get("wall") or 0
+    if s["type"] == "round":
+        a = _pipe(path, w / 2)
+        if not envelope and 0 < t < w / 2 - .2:
+            a = _one(a.cut(_pipe(path, w / 2 - t)))
+        return a
+    if envelope:
+        d = BIG
+    a = _slab(*_band_loops(path, w / 2), -d / 2, d / 2)
+    if not envelope and s["type"] == "box" and 0 < t < min(w, d) / 2 - .2:
+        a = _one(a.cut(_slab(*_band_loops(path, w / 2 - t), -d / 2 + t, d / 2 - t)))
+    return a
+
+
+def _solids(x):
+    if x is None:
+        return []
+    if isinstance(x, (list, tuple)):
+        return [s for q in x for s in _solids(q)]
+    return list(x.solids())
+
+
+def _one(x):
+    s = _solids(x)
+    if not s:
+        raise ValueError("nothing left of this part after cutting its joints")
+    return max(s, key=lambda q: q.volume)
+
+
+def loc(c):
+    return Location(tuple(c["position"]), tuple(c["rotation"]))
+
+
+def _key(c, by):
+    f = lambda q: {k: q.get(k) for k in ("type", "path", "section", "outline", "holes", "thickness", "mitres")}
+    rel = [(f(by[j]), [a - b for a, b in zip(by[j]["position"], c["position"])], by[j]["rotation"], c["rotation"])
+           for j in c.get("joins", []) if j in by]
+    return json.dumps([f(c), rel], sort_keys=True, default=lambda a: np.asarray(a).tolist())
+
+
+def solid(c, by):
+    """Solids in the component's own axes. `by` maps id -> component, needed for joints."""
+    k = _key(c, by)
+    if k in _cache:
+        _cache.move_to_end(k)
+        return _cache[k]
+    if c["type"] == "sheet":
+        t = c["thickness"]
+        res = [_one(_slab(c["outline"], [h["path"] for h in c["holes"]], -t / 2, t / 2))]
+    else:
+        a = _raw(c)
+        for m in c.get("mitres", []):
+            n = np.array(m["n"]) / np.linalg.norm(m["n"])
+            pl = Plane(_v(m["p"]), x_dir=_v(n), z_dir=(0, 0, 1))
+            box = Solid.make_box(BIG, 2 * BIG, 2 * BIG).moved(Pos(-BIG, -BIG, -BIG))
+            a = _one(a.cut(box.moved(pl.location)))
+        cutters = [_raw(by[j], c["section"]["width"]).moved(loc(c).inverse() * loc(by[j]))
+                   for j in c.get("joins", []) if j in by and by[j]["type"] == "member"]
+        s = _solids(a.cut(*cutters)) if cutters else [a]
+        if not s:
+            raise ValueError("this profile is completely inside the ones it joins")
+        s.sort(key=lambda q: -q.volume)
+        res = s[:1] if c["path"][0]["t"] == "L" else [q for q in s if q.volume > .05 * s[0].volume]
+    _cache[k] = res
+    while len(_cache) > 600:
+        _cache.popitem(last=False)
+    return res
+
+
+def mesh(c, by, tol=0.25, ang=0.18):
+    """Triangles plus true CAD edges for display, in the component's own axes."""
+    V, T, E, n = [], [], [], 0
+    vol, lo, hi = 0.0, np.full(3, 1e9), np.full(3, -1e9)
+    for s in solid(c, by):
+        v, t = s.tessellate(tol, ang)
+        v = np.array([(p.X, p.Y, p.Z) for p in v])
+        V.append(v)
+        T.append(np.array(t) + n)
+        n += len(v)
+        vol += s.volume
+        lo, hi = np.minimum(lo, v.min(0)), np.maximum(hi, v.max(0))
+        for e in s.edges():
+            k = 2 if str(e.geom_type).endswith("LINE") and not str(e.geom_type).endswith("BSPLINE") else \
+                int(np.clip(e.length / 6, 8, 64))
+            E.append(np.array([(p.X, p.Y, p.Z) for p in e.positions(np.linspace(0, 1, k))]))
+    return dict(v=np.concatenate(V), t=np.concatenate(T), edges=E, volume=vol, lo=lo, hi=hi)
