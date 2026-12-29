@@ -14,7 +14,7 @@ export default function TopBar() {
   const m = !!s.model, three = m && s.tab === 'model'
   const go = () => { if (!s.edited || confirm('Generate again from the picture? Your edits to this model will be replaced.')) generate() }
   return (
-    <header className="flex items-center gap-1 h-12 px-3 bg-panel border-b border-line">
+    <header className="flex flex-wrap items-center gap-1 min-h-12 py-2 px-3 bg-panel border-b border-line">
       <div className="flex items-center gap-2 font-semibold text-[15px] w-[250px] shrink-0">
         <svg width="20" height="20" viewBox="0 0 16 16" aria-hidden><path d="M1 1h14v14H1zM3 3v10h4V3zm6 0v4h4V3zm0 6v4h4V9z" fill="#1f4fd8" fillRule="evenodd" /></svg>
         Partition Forge

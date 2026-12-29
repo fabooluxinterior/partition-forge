@@ -1,4 +1,4 @@
-import { useEffect, lazy, Suspense } from 'react'
+import { Component, useEffect, lazy, Suspense, type ReactNode } from 'react'
 import { X } from 'lucide-react'
 import TopBar from './TopBar'
 import LeftPanel from './LeftPanel'
@@ -7,6 +7,19 @@ import PictureView from './PictureView'
 import SkpHelp from './SkpHelp'
 import { api, duplicate, patch, redo, remove, undo, useApp, save } from './store'
 const Viewport = lazy(() => import('./Viewport'))
+
+/** Keeps the rest of the app usable (editing, export) when the 3D view cannot run. */
+class ViewGuard extends Component<{ children: ReactNode }, { bad: boolean }> {
+  state = { bad: false }
+  static getDerivedStateFromError() { return { bad: true } }
+  render() {
+    return this.state.bad ? (
+      <div role="alert" className="h-full grid place-items-center"><div className="max-w-80 text-center">
+        <p className="font-semibold text-[14px]">The 3D view cannot start in this browser</p>
+        <p className="text-muted mt-1">Turn on graphics acceleration in the browser settings and reload, or use another browser. Your model is built: you can still edit and export it.</p>
+      </div></div>) : this.props.children
+  }
+}
 
 export default function App() {
   const s = useApp()
@@ -31,12 +44,12 @@ export default function App() {
     return () => { window.removeEventListener('keydown', k); window.removeEventListener('beforeunload', leave) }
   }, [])
   return (
-    <div className="h-full grid grid-rows-[auto_1fr] min-w-[1000px]">
+    <div className="h-full grid grid-cols-[minmax(0,1fr)] grid-rows-[auto_1fr] min-w-[1000px]">
       <TopBar />
-      <main className="grid grid-cols-[272px_1fr_292px] min-h-0">
+      <main className="grid grid-cols-[272px_minmax(0,1fr)_292px] min-h-0">
         <LeftPanel />
         <section className="relative min-w-0 min-h-0 border-x border-line">
-          {s.tab === 'model' && s.model ? <Suspense fallback={null}><Viewport /></Suspense> : <PictureView />}
+          {s.tab === 'model' && s.model ? <ViewGuard><Suspense fallback={null}><Viewport /></Suspense></ViewGuard> : <PictureView />}
           {s.job && (
             <div className="absolute inset-0 bg-paper/70 grid place-items-center z-30" role="status">
               <div className="w-80 bg-panel border border-line rounded-lg p-4 shadow-lg">
