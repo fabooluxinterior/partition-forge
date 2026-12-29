@@ -99,7 +99,7 @@ def _analyse(step, pid):
 
 def set_classes(d, classes):
     an = read(d / "analysis.json")
-    ok = {"open", "glass", "fluted_glass", "metal_panel", "wood_panel", "frame", "cnc", "auto", "ignore"}
+    ok = {"open", "glass", "fluted_glass", "metal_panel", "wood_panel", "stone_panel", "frame", "cnc", "auto", "ignore"}
     for r in an["regions"]:
         k = classes.get(r["id"])
         if k in ok and k != r["cls"]:

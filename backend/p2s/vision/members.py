@@ -6,6 +6,7 @@ All units are millimetres except where marked px.
 """
 import math
 import numpy as np, cv2
+import shapely
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
 from skimage.morphology import skeletonize
@@ -262,6 +263,14 @@ def looks_like_sheet(poly):
     hs = [Polygon(h) for h in poly.interiors]
     if len(hs) < 12:
         return False
+    if len(hs) <= 60:                                         # a heavy outer frame with thin straight bars is welded, whatever the angles
+        P = np.array(hs, dtype=object)
+        straight = np.mean([len(h.simplify(.02 * h.length ** .5 * h.area ** .25).exterior.coords) <= 7 for h in hs])
+        a, b = shapely.STRtree(P).query_nearest(P, exclusive=True, all_matches=False)
+        rib = float(np.median(shapely.distance(P[a], P[b])))
+        band = float(shapely.distance(poly.exterior, P).min())
+        if straight > .8 and rib > 0 and band > 1.35 * rib:
+            return False
     rect = sum(h.area / max(h.minimum_rotated_rectangle.area, 1e-6) > 0.93 for h in hs) / len(hs)
     return rect < 0.5
 
@@ -319,7 +328,7 @@ def decompose(poly, px, box=None):
                 have = have.union(g)
     _same_widths(mem, px)
     _extend_free(mem, poly, px)
-    mem = _dedupe(mem, px)
+    mem = _repair(_dedupe(mem, px), poly, px)
     _tangent_ends(mem, px)
     x0, y0, x1, y1 = poly.bounds
     for m in mem:
@@ -458,6 +467,123 @@ def _dedupe(mem, px):
         else:
             keep.append(m)
     return keep
+
+
+def bar_of(g, ratio=6, fill=.45):
+    """A long thin piece of outline as one straight bar, or None."""
+    q = g.minimum_rotated_rectangle
+    if g.envelope.area < (1.05 if ratio > 3 else 1.6) * q.area:       # upright or level unless it clearly is not
+        q = g.envelope
+    r = np.asarray(q.exterior.coords)
+    a, b = r[1] - r[0], r[2] - r[1]
+    if np.linalg.norm(a) < np.linalg.norm(b):
+        a, b = b, a
+    long, wide = np.linalg.norm(a), np.linalg.norm(b)
+    if long < ratio * wide or g.area < fill * long * wide:
+        return None
+    u, c = a / long, np.asarray(g.centroid.coords[0])
+    if min(abs(u)) < .03:
+        u = np.round(u)
+    n = np.array([-u[1], u[0]])
+    w = [q for t in np.linspace(-.45, .45, 31) if (q := _measure(g, c + u * long * t, n, 2 * wide))]
+    if len(w) < 12:
+        return None
+    lo, hi = np.median(np.array(w), axis=0)
+    t = (np.asarray(g.exterior.coords) - c) @ u
+    c = c + n * (lo + hi) / 2
+    return Member("L", c + np.linspace(t.min(), t.max(), 9)[:, None] * u, float(hi - lo))
+
+
+def fit_between(mem, room):
+    """End each loose bar just where it meets its neighbours, on both of its edges."""
+    far = max(room.bounds[2] - room.bounds[0], room.bounds[3] - room.bounds[1])
+    for m in mem:
+        m.joins, m.mitres = [], []
+        if m.kind != "L":
+            continue
+        t, n = (m.t0 + m.t1) / 2, np.array([-m.u[1], m.u[0]])
+        r = [q for k in (-.48, 0, .48) if (q := _measure(room, m.c + m.u * t + n * k * m.w, m.u, far))]
+        if len(r) == 3:
+            lo, hi = t + max(q[0] for q in r), t + min(q[1] for q in r)
+            if hi - lo > .6 * m.length:
+                m.t0, m.t1 = lo, hi
+
+
+def rhythm(mem, metal, px):
+    """Parallel loose bars are one product: same width, same spacing. Pieces of one bar are joined, and a bar
+    missing from the rhythm is put back where the picture shows metal along its line."""
+    if len(mem) < 5 or any(m.kind != "L" for m in mem):
+        return mem
+    main = max(mem, key=lambda m: sum(k.length for k in mem if abs(k.u @ m.u) > .999))
+    u = np.array(main.u) if main.u[1] > 0 else -np.array(main.u)
+    n = np.array([-u[1], u[0]])
+    par = [m for m in mem if abs(m.u @ u) > .9985 and m.length > 5 * m.w]
+    if len(par) < 5:
+        return mem
+    w = float(np.median([m.w for m in par]))
+    row = sorted(((float(m.c @ n), *sorted(((m.c + m.u * m.t0) @ u, (m.c + m.u * m.t1) @ u)), m) for m in par), key=lambda q: q[0])
+    bars = []
+    for o, a, b, m in row:                                    # pieces on one line
+        if bars and o - bars[-1][0] < 1.2 * w:
+            p = bars[-1]
+            keep = o if b - a > p[2] - p[1] else p[0]
+            bars[-1] = [keep, min(a, p[1]), max(b, p[2])]
+        else:
+            bars.append([o, a, b])
+    step = float(np.median(np.diff([q[0] for q in bars])))
+    fat = metal.buffer(.6 * px)
+    more = []
+    for p, q in zip(bars, bars[1:]):
+        k = int(round((q[0] - p[0]) / step))
+        if 2 <= k <= 4 and abs((q[0] - p[0]) / step - k) < .2:
+            for i in range(1, k):
+                o, a, b = (np.array(p) * (k - i) + np.array(q) * i) / k
+                s = LineString([n * o + u * a, n * o + u * b])
+                if s.buffer(.6 * w, cap_style="flat").intersection(fat).area > .3 * w * s.length:
+                    more.append([o, a, b])
+    out = [] if len(bars) > 5 else [m for m in mem if m not in par and not any(abs(m.c @ n - o) < 1.5 * w and abs(m.u @ u) > .98 for o, _, _ in bars)]
+    for o, a, b in bars + more:
+        m = Member("L", n * o + u * np.linspace(a, b, 9)[:, None], w)
+        m.outer = False
+        out.append(m)
+    return out
+
+
+def _repair(mem, poly, px):
+    """Check the bars against the outline: drop what is not on metal, add straight bars that were missed."""
+    fat = poly.buffer(.5 * px)
+    keep = []
+    for m in sorted(mem, key=lambda m: -m.length):
+        g = m.shape(px / 2)
+        if g.intersection(fat).area < .8 * g.area:
+            continue
+        if keep and m.kind == "L" and m.length < 14 * m.w:    # a crooked splinter lying on real bars
+            near = [k for k in keep if k.kind == "L" and k.length > 2 * m.length and .9 < abs(k.u @ m.u) < .9998]
+            if near and g.difference(unary_union([k.shape(px / 2) for k in near]).buffer(px)).area < .6 * g.area:
+                continue
+        keep.append(m)
+    rest = poly.difference(unary_union([m.shape(px / 2) for m in keep]).buffer(.8 * px)) if keep else poly
+    new = []
+    for g in getattr(rest, "geoms", [rest]):
+        if g.is_empty or g.area < 12 * px * px:
+            continue
+        r = np.asarray(g.minimum_rotated_rectangle.exterior.coords)
+        a, b = r[1] - r[0], r[2] - r[1]
+        if np.linalg.norm(a) < np.linalg.norm(b):
+            a, b = b, a
+        long, wide = np.linalg.norm(a), np.linalg.norm(b)
+        if long < 3 * wide or g.area < .6 * long * wide or keep and long < .05 * keep[0].length:
+            continue
+        c, u = r[:4].mean(0), a / long
+        if min(abs(u)) < .02:
+            u = np.round(u)
+        w = [q[1] - q[0] for t in np.linspace(-.35, .35, 9) if (q := _measure(poly, c + u * long * t, np.array([-u[1], u[0]]), 3 * wide))]
+        if len(w) > 5:
+            new.append(Member("L", c + u * np.linspace(-.5, .5, 7)[:, None] * long, float(np.median(w))))
+    if new:
+        _same_widths(keep + new, px)
+        _extend_free(new, poly, px)
+    return keep + new
 
 
 def _tidy(mem, px, box):

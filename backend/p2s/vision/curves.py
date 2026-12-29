@@ -232,7 +232,7 @@ def straight_sides(raw, px, sides=10):
             return None
         if len(a) > 2 * sides:
             continue
-        lines = []
+        lines, bowed, whole = [], 0.0, 1e-9
         for i in range(len(a)):
             u, v = a[i], a[(i + 1) % len(a)]
             n = np.linalg.norm(v - u)
@@ -245,7 +245,15 @@ def straight_sides(raw, px, sides=10):
                 continue
             o0 = np.median(o[m])                              # most of the side decides where it runs
             m &= np.abs(o - o0) < max(1.5 * px, .02 * n)
+            if n > 9 * px:                                    # a side that bows evenly is a curve
+                s3 = [o[m & (t >= n * a / 3) & (t < n * (a + 1) / 3)] for a in range(3)]
+                if all(len(x) > 1 for x in s3):
+                    s3 = [float(np.median(x)) for x in s3]
+                    bowed += n if abs(s3[1] - (s3[0] + s3[2]) / 2) > .45 * px else 0
+            whole += n
             q = p[m]
+            if len(q) < 4:
+                continue
             for _ in range(4):
                 k = q.mean(0)
                 e = np.linalg.svd(q - k, full_matrices=False)[2][0]
@@ -260,6 +268,8 @@ def straight_sides(raw, px, sides=10):
                     lines[-1] = (k, e, n)
                 continue
             lines.append((k, e, n))
+        if bowed > .3 * whole:
+            continue
         if len(lines) > 3 and abs(lines[0][1][0] * lines[-1][1][1] - lines[0][1][1] * lines[-1][1][0]) < .06 \
                 and abs((lines[0][0] - lines[-1][0]) @ [-lines[0][1][1], lines[0][1][0]]) < 2.5 * px:
             lines.pop(0 if lines[0][2] < lines[-1][2] else -1)
@@ -286,7 +296,10 @@ def fit_closed(raw, px, tol=None, clean=True):
     bend = [np.linalg.norm(np.array(s["p"][1]) - (np.array(s["p"][0]) + s["p"][2]) / 2) for s in path if s["t"] == "A"]
     tidy = "S" not in kinds and len(path) <= 6 and all(b > 3 * px for b in bend)
     if clean and tol is None and kinds[0] != "C" and not tidy:
-        v = straight_sides(raw, px)
+        try:
+            v = straight_sides(raw, px)
+        except (ValueError, np.linalg.LinAlgError):
+            v = None
         if v is not None:
             return _clean([{"t": "L", "p": [v[i], v[(i + 1) % len(v)]]} for i in range(len(v))], px)
     return path

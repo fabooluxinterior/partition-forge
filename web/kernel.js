@@ -10,12 +10,15 @@ export function makeKernel(oc) {
   const arr = (p) => (p.toJs ? p.toJs() : p)
   const V = (p) => arr(p)
   const spline = (pts) => {
-    const a = new oc.NCollection_HArray1_gp_Pnt(1, pts.length)
-    pts.forEach((p, i) => a.SetValue(i + 1, new oc.gp_Pnt(...p)))
-    const f = new oc.GeomAPI_Interpolate(a, false, 1e-7)
-    f.Perform()
-    if (!f.IsDone()) throw new Error('spline could not be fitted')
-    return R.cast(new oc.BRepBuilderAPI_MakeEdge(f.Curve()).Edge())
+    // through every point, ends included; the ends are what neighbouring edges are joined to
+    for (const tolerance of [1e-3, 1e-2, .05]) {
+      try {
+        const e = R.makeBSplineApproximation(pts, { tolerance, degMin: 3, degMax: 5 })
+        const near = (a, b) => Math.hypot(a.x - b[0], a.y - b[1], a.z - b[2]) < 1e-5
+        if (near(e.startPoint, pts[0]) && near(e.endPoint, pts[pts.length - 1])) return e
+      } catch { /* try a looser fit */ }
+    }
+    throw new Error('spline could not be fitted')
   }
   const edgeKind = (e) => e.geomType
   return {

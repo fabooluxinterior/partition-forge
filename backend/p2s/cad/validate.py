@@ -1,6 +1,7 @@
 """Checks run before a model is shown: solids, joints, overlaps, and match with the picture."""
 import numpy as np
 import shapely
+import shapely.affinity
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
 from . import solids as S
@@ -15,6 +16,10 @@ def footprint(c, by):
     k = (id(m), tuple(c["position"]), tuple(c["rotation"]))
     if k in _feet and _feet[k][0] is m:
         return _feet[k][1]
+    if c["type"] == "sheet" and not any(c["rotation"]):
+        g = shapely.affinity.translate(S.sheet_polygon(c), *c["position"][:2])
+        _feet[k] = (m, g)
+        return g
     v = m["v"] @ _rot(c["rotation"]).T + c["position"]
     tri = v[m["t"]]
     p, q = tri[:, 1, :2] - tri[:, 0, :2], tri[:, 2, :2] - tri[:, 0, :2]
@@ -50,34 +55,41 @@ def run(model, analysis=None, step=lambda *a: None):
     for i, c in enumerate(comps):
         step(f"Checking {c['name']}", .6 + .2 * i / len(comps))
         try:
-            s = S.solid(c, by)
-            shape[c["id"]] = [q.moved(S.loc(c)) for q in s]
             m = S.mesh(c, by)
-            ok = S.closed(m) and m["volume"] > 0 and all(q.is_valid for q in s)
+            flat = c["type"] == "sheet"
+            ok = S.closed(m) and m["volume"] > 0 and (flat or all(q.is_valid for q in S.solid(c, by)))
+            shape[c["id"]] = c
             tight += ok
             if not ok:
                 bad(c, "error", f"{c['name']} is not a closed solid")
         except Exception as e:
             bad(c, "error", f"{c['name']} could not be built: {e}")
     ids = list(shape)
+    hair = min(2.0, .8 * float(np.mean(model.get("mm_per_px") or [1])))      # finer than the picture shows
     foot, z = {}, {}
     for i in ids:
         m = S.mesh(by[i], by)
         w = (m["v"] @ _rot(by[i]["rotation"]).T + by[i]["position"])[:, 2]
         foot[i], z[i] = footprint(by[i], by), (float(w.min()), float(w.max()))
     touch = {i: set() for i in ids}
-    tree = shapely.STRtree([foot[i] for i in ids])
-    for a, b in zip(*tree.query([foot[i] for i in ids], predicate="dwithin", distance=1.5)):
+    G = np.array([foot[i] for i in ids], dtype=object)
+    near = shapely.STRtree(G).query(G, predicate="dwithin", distance=1.5) if len(ids) > 1 else ([], [])
+    for a, b in zip(*near):
         i, j = ids[a], ids[b]
         depth = min(z[i][1], z[j][1]) - max(z[i][0], z[j][0])
         if a >= b or depth < -1.5:
             continue
         touch[i].add(j)
         touch[j].add(i)
-        both = foot[i].intersection(foot[j]).area             # front views overlap by more than a hair?
+        inter = foot[i].intersection(foot[j])                 # front views overlap by more than the picture can show?
+        both = inter.area if not inter.buffer(-hair).is_empty else 0
         if depth > .01 and both > max(4, .002 * min(foot[i].area, foot[j].area)):
-            v = sum(sum(x.volume for x in S._solids(p.intersect(q))) for p in shape[i] for q in shape[j])
-            small = min(sum(p.volume for p in shape[i]), sum(p.volume for p in shape[j]))
+            if by[i]["type"] == by[j]["type"] == "sheet" and not any(by[i]["rotation"] + by[j]["rotation"]):
+                v = both * depth
+            else:
+                A, B = ([q.moved(S.loc(by[k])) for q in S.solid(by[k], by)] for k in (i, j))
+                v = sum(sum(x.volume for x in S._solids(p.intersect(q))) for p in A for q in B)
+            small = min(S.mesh(by[i], by)["volume"], S.mesh(by[j], by)["volume"])
             if v > max(30, .002 * small):
                 bad([i, j], "warning", f"{by[i]['name']} and {by[j]['name']} overlap by {v / 1000:.1f} cm³")
     if len(ids) > 1:
@@ -100,9 +112,12 @@ def traced(model, an):
     f = lambda o: Polygon(np.c_[(np.array(o)[:, 0] - ox) * sx, (oy - np.array(o)[:, 1]) * sy]).buffer(0)
     R = an["regions"]
     out = unary_union([f(r["outline"]) for r in R if r["parent"] is None])
-    for r in R:
-        if r["cls"] in ("open", "ignore") and r["kind"] == "cell":
-            out = out.difference(f(r["outline"]))
+    gone = [f(r["outline"]) for r in R if r["cls"] in ("open", "ignore") and r["kind"] == "cell"]
+    out = out.difference(unary_union(gone)) if gone else out
+    for r in R:                                               # pieces traced one by one are more exact than the whole
+        if r.get("parts"):
+            one = unary_union([f(p["outline"]) for p in r["parts"]]).buffer(1.6 * sx).buffer(-1.6 * sx)
+            out = out.difference(f(r["outline"]).buffer(2 * sx)).union(one)
     for r in R:                                               # parts the user drew inside an opening
         if r.get("manual") and r["cls"] not in ("open", "ignore"):
             out = out.union(f(r["outline"]))

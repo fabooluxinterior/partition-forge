@@ -37,6 +37,18 @@ def run(bgr, step=lambda *a: None, quad=None, straighten="auto", full_image=Fals
     step("Removing background", .2)
     mask = None
     L = N.lab(N.denoise(im))
+    shift = np.zeros(2)
+    page = I.backdrop(L) if quad is None and not full_image else None
+    if page:                                                  # work inside the backdrop, leave the page margins out
+        x0, y0, x1, y1 = page
+        # the partition runs to the edge of the backdrop: add a strip of wall above and below it
+        pad = max(24, int(.04 * (y1 - y0)))
+        im, L = im[y0:y1, x0:x1], L[y0:y1, x0:x1]
+        e = max(4, im.shape[1] // 25)
+        c, l = ([float(v) for v in np.median(a[:, :e].reshape(-1, 3), 0)] for a in (im, L))
+        im = cv2.copyMakeBorder(im, pad, pad, 0, 0, cv2.BORDER_CONSTANT, value=c)
+        L = cv2.copyMakeBorder(L, pad, pad, 0, 0, cv2.BORDER_CONSTANT, value=l)
+        shift = np.array([x0, y0 - pad], float)
     first = I.silhouette(im, full_image=full_image, L=L)
     if use_ai and first["confidence"] < .9 and not full_image and ai.available("sam2"):
         step("Isolating the partition with SAM 2", .28)
@@ -52,6 +64,8 @@ def run(bgr, step=lambda *a: None, quad=None, straighten="auto", full_image=Fals
         except Exception as e:
             warn.append(f"SAM 2 could not run ({type(e).__name__}); used the built-in method.")
     auto = I.auto_quad(first["mask"]) if not full_image else None
+    if auto is not None and I.is_skewed(auto) and min(I.sides_on_edges(auto, L)) < .75:
+        auto = None                                           # a shadow, not a tilted view
     q = np.asarray(quad, float) * scale if quad is not None else auto
 
     step("Straightening the view", .35)
@@ -139,10 +153,11 @@ def run(bgr, step=lambda *a: None, quad=None, straighten="auto", full_image=Fals
                     "and correct any that are wrong.")
     res = dict(tone=tone, size=[work.shape[1], work.shape[0]], bounds=[*b0.tolist(), *b1.tolist()],
                method=sil["method"], confidence=sil["confidence"], straightened=skew, warnings=warn,
-               quad=(I.order_quad(q) / scale).tolist() if q is not None else None,
+               quad=((I.order_quad(q) + shift) / scale).tolist() if q is not None else None,
                original_size=[bgr.shape[1], bgr.shape[0]], ai=ai.status(),
                regions=[dict(id=d["id"], kind=d["kind"], cls=d["cls"], confidence=d["confidence"], reason=d["reason"],
                              parent=d["parent"], depth_hint=d.get("depth_hint"), lab=[float(v) for v in d["lab"]],
+                             **(dict(parts=[dict(outline=np.round(p["outline"], 3).tolist(), lab=[float(v) for v in p["lab"]], rod=bool(p["rod"])) for p in d["parts"]]) if d.get("parts") else {}),
                              outline=np.round(d["outline"], 3).tolist(), manual=d.get("manual", False)) for d in nodes])
     return res, dict(L=L, work=work, gray=gray, edges=edges, mask=fill_holes(sil["mask"]))
 

@@ -76,7 +76,7 @@ function RegionBox() {
   const { analysis, region } = useApp()
   const r = analysis!.regions.find((x) => x.id === region)
   if (!r) return <Sec t="Correct a region"><p className="text-muted">Click any area of the picture to see what it was read as and change it.</p></Sec>
-  const opts = r.kind === 'structure' ? ['auto', 'frame', 'cnc'] : ['glass', 'fluted_glass', 'open', 'metal_panel', 'wood_panel', 'ignore']
+  const opts = r.kind === 'structure' ? ['auto', 'frame', 'cnc'] : ['glass', 'fluted_glass', 'open', 'metal_panel', 'wood_panel', 'stone_panel', 'ignore']
   return (
     <Sec t="Selected region">
       <div className="space-y-0.5 mt-1" role="radiogroup" aria-label="Region type">{opts.map((k) => (

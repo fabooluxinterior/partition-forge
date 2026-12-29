@@ -26,6 +26,8 @@ def material(kind, lab):
                     color=col, opacity=0.45 if kind == "glass" else 0.6)
     if kind == "wood":
         return dict(type="wood", name="Wood", color=col, opacity=1)
+    if kind == "stone":
+        return dict(type="stone", name="Stone / marble slab", color=col, opacity=1)
     if kind == "rubber":
         return dict(type="rubber", name="Black gasket", color="#1b1b1d", opacity=1)
     return dict(type="metal", name=metal_name(lab), color=col, opacity=1)

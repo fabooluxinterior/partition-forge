@@ -43,6 +43,14 @@ Run `install_ai_windows.bat`. The app works without them.
 | Depth Anything V2 small | A relative depth value stored with each part (`depth_hint`). It never sets a dimension |
 | DINOv2 small | Giving repeated, look-alike areas the same type |
 
+## What it recognises
+
+- Pierced and laser-cut screens, up to about 1,700 cutouts, also where light or shade changes across the panel
+- Frames with straight, angled and curved profiles, glass and fluted glass panes
+- Stone or board slabs in a frame, with a lattice or bars between them
+- Bent rings, one inside another, on posts; cane infill
+- Plates or coloured shells carried on rods
+
 ## How it works
 
 | Folder | Job |
@@ -80,3 +88,4 @@ Copy `frontend/dist-web` to the `gh-pages` branch. `web/kernel.js` and `web/pyth
 - One picture shows one face. Depth, wall thickness, glass thickness and the back are estimates.
 - Very busy photos, strong reflections and people or furniture in front of the partition need corner points or manual corrections.
 - Relief carving is not rebuilt; CNC panels are flat sheets with cutouts.
+- Shaped shells and plates are made flat; their bend cannot be measured from a front view.

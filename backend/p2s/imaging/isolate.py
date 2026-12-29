@@ -87,8 +87,21 @@ def silhouette(bgr, ai_mask=None, full_image=False, L=None):
     thr = max(9.0, 3.2 * bg.noise)
     fg = cv2.morphologyEx((D > thr).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) > 0
     if bg.uniform and fg.any():                               # halo and compression ripples round the outline
-        firm = _keep_main(D > max(thr, .3 * float(np.median(D[fg][::7]))))
-        fg = fg & fill_holes(firm)
+        firm = fill_holes(_keep_main(D > max(thr, .3 * float(np.median(D[fg][::7])))))
+        # shadows and watermarks are much fainter than the partition that casts or carries them
+        hard = fill_holes(_keep_main(D > max(thr, .5 * float(np.percentile(D[fg][::7], 88)))))
+        hard = cv2.dilate(hard.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        if hard.sum() > .72 * firm.sum():                     # real metal ends on a crisp edge, a shadow fades out
+            gr = _gradient(L)
+            crisp = cv2.dilate((gr > max(1.6, 5 * float(np.median(gr[::3, ::3])))).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+            lost = firm & ~hard
+            n, lb = cv2.connectedComponents(lost.astype(np.uint8), connectivity=4)
+            out = lost & (cv2.erode(np.pad(firm.astype(np.uint8), 1), np.ones((3, 3), np.uint8))[1:-1, 1:-1] == 0)
+            tot, hit = np.bincount(lb[out], minlength=n), np.bincount(lb[out & crisp], minlength=n)
+            real = (hit > .6 * np.maximum(tot, 1)) & (np.bincount(lb[cv2.erode(lost.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0], minlength=n) > 0)
+            real[0] = False
+            firm = hard | real[lb]
+        fg = fg & firm
     if bg.uniform and fg.any():                               # lamp glow on the wall has no edge where it starts
         strong = float(np.median(D[fg][::7]))
         gr = _gradient(L)
@@ -128,13 +141,24 @@ def silhouette(bgr, ai_mask=None, full_image=False, L=None):
                 fg[y:y + bh, x:x + bw][lb[y:y + bh, x:x + bw] == i] = False
         fg = _keep_main(fg)
     if bg.uniform:
-        fg = _complete_rectangle(fg, L)
+        n, lb, st, _ = cv2.connectedComponentsWithStats(fill_holes(fg).astype(np.uint8), connectivity=8)
+        big = 1 + np.nonzero(st[1:, 4] > .3 * st[1:, 4].max())[0] if n > 1 else []
+        if len(big) > 1:                                      # several units: each has its own outline
+            for i in big:
+                one = fg & (lb == i)
+                fg = (fg & ~one) | _complete_rectangle(one, L)
+        else:
+            fg = _complete_rectangle(fg, L)
     cover = fill_holes(fg).mean()
     if bg.uniform and 0.03 < cover < 0.97:
         # Tight crop: the "background" we sampled was really the frame itself
         ys, xs = np.nonzero(fg)
         marg = np.array([xs.min(), w - 1 - xs.max(), ys.min(), h - 1 - ys.max()], float)
-        n = cv2.connectedComponents(fg.astype(np.uint8))[0] - 1
+        n, _, st, _ = cv2.connectedComponentsWithStats(fg.astype(np.uint8), connectivity=4)
+        n -= 1
+        ext = st[1:, 2].astype(float) * st[1:, 3]
+        if n >= 8 and ext.max() < .2 * h * w and np.ptp(xs) > .6 * w and np.ptp(ys) > .6 * h:
+            return dict(mask=np.ones((h, w), bool), bg=bg, method="whole image", confidence=0.8)     # many separate holes in a sheet that fills the picture
         if marg.max() < 0.07 * max(h, w) and marg.min() > 2 and marg.max() < 3 * marg.min() \
                 and _touches_border_uniform(L, bg) and np.median(L[~fg][::7, 0]) < np.median(L[fg][::7, 0]) - 12 and n >= 1:
             return dict(mask=np.ones((h, w), bool), bg=bg, method="whole image (tight crop)", confidence=0.6)
@@ -165,8 +189,9 @@ def _complete_rectangle(fg, L):
     """Glare can make part of a frame vanish into the wall. If the rest is clearly a rectangle and a
     faint line still runs along the missing part, close the rectangle."""
     body = fill_holes(fg)
-    ys, xs = np.nonzero(body.any(1))[0], np.nonzero(body.any(0))[0]
-    if not len(ys):
+    # extent of the body itself: a speck of watermark beside it does not count
+    ys, xs = (np.nonzero((m := body.sum(a)) > .12 * m.max())[0] for a in (1, 0))
+    if not len(ys) or not body.any():
         return fg
     y0, y1, x0, x1 = ys[0], ys[-1], xs[0], xs[-1]
     share = body[y0:y1 + 1, x0:x1 + 1].mean()
@@ -175,18 +200,23 @@ def _complete_rectangle(fg, L):
     gr = _gradient(L)
     line = cv2.dilate((gr > max(.45, 3 * np.median(gr[::3, ::3]))).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     miss = seen = 0
+    shares = []
     for has, ln in ((body[y0:y0 + 5, x0:x1 + 1].any(0), line[max(y0 - 2, 0):y0 + 4, x0:x1 + 1].any(0)),
                     (body[y1 - 4:y1 + 1, x0:x1 + 1].any(0), line[y1 - 3:y1 + 3, x0:x1 + 1].any(0)),
                     (body[y0:y1 + 1, x0:x0 + 5].any(1), line[y0:y1 + 1, max(x0 - 2, 0):x0 + 4].any(1)),
                     (body[y0:y1 + 1, x1 - 4:x1 + 1].any(1), line[y0:y1 + 1, x1 - 3:x1 + 3].any(1))):
-        if has.mean() < .35:
-            return fg
+        shares.append(has.mean())
         miss += (~has).sum()
         seen += (~has & ln).sum()
-    if miss < 10 or seen < .7 * miss:
+    shares.sort()
+    # one side may be almost gone when the other three are plainly there
+    if shares[0] < .35 and (shares[0] < .06 or shares[1] < .7) or miss < 10 or seen < (.08 if shares[1] > .97 and shares[0] > .2 else .25 if shares[1] > .9 else .7) * miss:
         return fg
     # the rim itself is enough: the inside is worked out from edges later
     out = fg.copy()
+    if shares[1] > .9:                                        # specks outside a plain rectangle are not part of it
+        out[:max(y0 - 1, 0)] = out[y1 + 2:] = False
+        out[:, :max(x0 - 1, 0)] = out[:, x1 + 2:] = False
     out[y0:y0 + 3, x0:x1 + 1] = out[y1 - 2:y1 + 1, x0:x1 + 1] = True
     out[y0:y1 + 1, x0:x0 + 3] = out[y0:y1 + 1, x1 - 2:x1 + 1] = True
     return out
@@ -214,7 +244,47 @@ def _by_frame_colour(L):
             s = f.mean() * (solid > .9) * even * (1.6 if st[i, 4] < .7 * f.sum() else 1)
             if s > score:
                 best, score = f, s
+                rest = [j for j in range(1, n) if j != i and st[j, 2] * st[j, 3] > .3 * st[i, 2] * st[i, 3]
+                        and .5 < st[j, 3] / st[i, 3] < 2 and not (st[j, 0] < 2 and st[j, 0] + st[j, 2] > w - 3)]
+                for j in rest:                                # sister units of the same colour
+                    best = best | fill_holes(l2 == j)
     return best
+
+
+def backdrop(L):
+    """A screenshot or catalogue page: a plain backdrop picture sits inside plain page margins, and the partition
+    runs from its top to its bottom. Returns the crop (x0, y0, x1, y1) that leaves the page out, or None."""
+    h, w = L.shape[:2]
+    bg = Background(L)
+    if not bg.uniform:
+        return None
+    D = bg.distance(L)
+    body = fill_holes(_keep_main(cv2.morphologyEx((D > max(9.0, 3.2 * bg.noise)).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) > 0))
+    ys, xs = np.nonzero(body.mean(1) > .3)[0], np.nonzero(body.mean(0) > .3)[0]
+    if not len(ys) or not len(xs):
+        return None
+    y0, y1, x0, x1 = ys[0], ys[-1] + 1, xs[0], xs[-1] + 1
+    if x1 - x0 < 100 or y1 - y0 < 100:
+        return None
+    e = int(.07 * (x1 - x0))
+    if min(body[y0:y1, x0:x0 + e].mean(), body[y0:y1, x1 - e:x1].mean()) < .98:
+        return None
+    s = L[y0 + 4:y1 - 4, x0 + 4:x1 - 4]
+    q = max(6, int(.06 * s.shape[1]))
+    a, b = s[:, :q].reshape(-1, 3), s[:, -q:].reshape(-1, 3)
+    ca, cb = np.median(a[::5], 0), np.median(b[::5], 0)
+    if np.linalg.norm(ca - cb) > 7 or max(np.percentile(np.linalg.norm(a[::5] - ca, axis=1), 90), np.percentile(np.linalg.norm(b[::5] - cb, axis=1), 90)) > 6:
+        return None
+    wall = _len(s - np.float32((ca + cb) / 2)) < 8
+    col = wall.mean(0)
+    side = np.nonzero(col < .8)[0]                            # plain strip on the left and on the right
+    if not len(side) or side[0] < .08 * s.shape[1] or s.shape[1] - side[-1] < .08 * s.shape[1]:
+        return None
+    mid = wall[:, side[0]:side[-1] + 1]
+    ends = max(mid[:4].mean(), mid[-4:].mean())
+    if ends > .4 or not .02 < mid.mean() < .9:                # the partition must reach both ends and show the wall through
+        return None
+    return int(x0 + 4), int(y0 + 2), int(x1 - 4), int(y1 - 2)
 
 
 def _touches_border_uniform(L, bg):
@@ -239,6 +309,10 @@ def _cross(l1, l2):
 
 def auto_quad(mask):
     """Four corners of the partition when its outline really is four-sided, else None."""
+    n, lb, st, _ = cv2.connectedComponentsWithStats(fill_holes(mask).astype(np.uint8), connectivity=8)
+    big = 1 + np.nonzero(st[1:, 4] > .25 * st[1:, 4].max())[0] if n > 1 else []
+    if len(big) > 1:                                          # several units side by side are not one rectangle
+        return None
     pts = np.argwhere(mask)[:, ::-1].astype(np.float32)
     if len(pts) < 50:
         return None
@@ -326,6 +400,18 @@ def rectify(bgr, quad, margin=0.05, aspect=None):
     out = cv2.warpPerspective(bgr, H, (int(round(ww + 2 * m)), int(round(hh + 2 * m))),
                               flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
     return out, H
+
+
+def sides_on_edges(q, L):
+    """Share of each side of the quad that lies on a real edge. A shadow has a soft border and scores low."""
+    gr = _gradient(L)
+    near = cv2.dilate((gr > max(2.5, 5 * float(np.median(gr[::3, ::3])))).astype(np.uint8), np.ones((5, 5), np.uint8))
+    out = []
+    for i in range(4):
+        p = q[i] + (q[(i + 1) % 4] - q[i]) * np.linspace(.03, .97, 200)[:, None]
+        j = np.round(p).astype(int).clip(0, [L.shape[1] - 1, L.shape[0] - 1])
+        out.append(float(near[j[:, 1], j[:, 0]].mean()))
+    return out
 
 
 def is_skewed(q, tol=0.006):

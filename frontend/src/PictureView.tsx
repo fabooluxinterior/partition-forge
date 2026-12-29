@@ -56,7 +56,7 @@ export default function PictureView() {
           {s.settings.quad && <button className="btn" onClick={() => reanalyse({ quad: null })}>Automatic</button>}
           <button className="btn btn-main" onClick={() => reanalyse({ quad, full_image: false })}>Detect again</button></>}
         {mode === 'draw' && <><span>Click around the region.</span>
-          <select className="field !w-36" aria-label="Region type" value={cls} onChange={(e) => setCls(e.target.value)}>{['open', 'glass', 'fluted_glass', 'metal_panel', 'wood_panel'].map((k) => <option key={k} value={k}>{CLASS[k].label}</option>)}</select>
+          <select className="field !w-36" aria-label="Region type" value={cls} onChange={(e) => setCls(e.target.value)}>{['open', 'glass', 'fluted_glass', 'metal_panel', 'wood_panel', 'stone_panel'].map((k) => <option key={k} value={k}>{CLASS[k].label}</option>)}</select>
           <span className="flex-1" /><button className="btn" onClick={() => setMode('regions')}>Cancel</button><button className="btn btn-main" disabled={pts.length < 3} onClick={finish}>Add region</button></>}
       </div>
       <svg ref={svg} viewBox={box.join(' ')} className={`flex-1 min-h-0 w-full touch-none ${mode === 'draw' ? 'cursor-crosshair' : ''}`} aria-label="Reference picture with detected regions"

@@ -174,3 +174,28 @@ def test_flat_arc_is_a_line():
     from p2s.vision.curves import sample, transform
     a = [{"t": "A", "p": [[0, 0], [5, 0], [10, 0]]}]
     assert len(sample(a[0])) == 2 and transform(a, lambda q: q)[0]["t"] == "L"
+
+
+@pytest.mark.parametrize("name", ["stone", "rings", "plates", "shells"])
+def test_assemblies(name):
+    """Different kinds of parts in one partition stay separate parts."""
+    import assemblies
+    an, ar = analyse.run(getattr(assemblies, name)(), use_ai=False)
+    m = reconstruct.build(an, ar["L"], height=2400)
+    r = validate.run(m, an)
+    assert r["watertight"] == len(m["components"]) and not [i for i in r["issues"] if i["level"] == "error"]
+    by = {c["id"]: c for c in m["components"]}
+    for c in m["components"]:                                 # the exact CAD solid (STEP) agrees with the mesh
+        if c["type"] == "sheet":
+            v = solids.solid(c, by)
+            assert all(q.is_valid for q in v) and abs(sum(q.volume for q in v) / solids.mesh(c, by)["volume"] - 1) < .01
+    n = lambda f: sum(bool(f(c)) for c in m["components"])
+    if name == "stone":
+        assert n(lambda c: c["material"]["type"] == "stone") == 2 and n(lambda c: c["category"] == "frame") == 4
+        assert n(lambda c: c["type"] == "member") == 11
+    if name == "rings":
+        assert n(lambda c: c["name"].startswith("Bent ring")) == 2 and n(lambda c: c["type"] == "member") == 3
+    if name == "plates":
+        assert n(lambda c: c["name"].startswith("Plate")) == 9 and n(lambda c: c["type"] == "member") == 4
+    if name == "shells":
+        assert n(lambda c: c["name"].startswith("Plate")) == 16 and n(lambda c: c["type"] == "member") == 6

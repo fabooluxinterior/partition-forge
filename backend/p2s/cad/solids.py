@@ -3,8 +3,10 @@ import json
 import math
 from collections import OrderedDict
 import numpy as np
+import shapely
+from shapely.geometry import Polygon
 from build123d import (Axis, Edge, Face, Location, Plane, Pos, Solid, Vector, Wire)
-from ..vision.curves import sample, arc_angles
+from ..vision.curves import sample, arc_angles, points
 
 BIG = 5000.0
 _cache = OrderedDict()
@@ -119,6 +121,45 @@ def loc(c):
     return Location(tuple(c["position"]), tuple(c["rotation"]))
 
 
+def _sheet_solid(c, t):
+    """Exact solid of a sheet. It must agree with the drawing it came from: a free curve can overshoot in
+    the CAD kernel, and then its traced points are used instead."""
+    P = sheet_polygon(c, .15)
+    paths = [c["outline"], *[h["path"] for h in c["holes"]]]
+
+    def good(s):
+        return s.is_valid and abs(s.volume - P.area * t) < .004 * P.area * t + .05 * P.length * t * .1
+
+    def straight(p, only=("S",)):
+        out = []
+        for q in p:
+            v = sample(q, .15) if q["t"] in only else None
+            out += [q] if v is None else [dict(t="L", p=[a.tolist(), b.tolist()]) for a, b in zip(v[:-1], v[1:])
+                                          if np.linalg.norm(np.subtract(a, b)) > 1e-3]
+        return out
+    for k in (lambda p: p, straight):
+        try:
+            q = [k(p) for p in paths]
+            s = _one(_slab(q[0], q[1:], -t / 2, t / 2))
+            if good(s):
+                return s
+        except Exception:
+            pass
+    ln = lambda r: [dict(t="L", p=[list(a), list(b)]) for a, b in zip(r.coords[:-1], r.coords[1:])]
+    P = P if P.is_valid else P.buffer(0)
+    for e in (.02, .06, .15):                                 # near-duplicate points make edges too short for CAD
+        q = P.simplify(e).buffer(0)
+        q = max(getattr(q, "geoms", [q]), key=lambda g: g.area)
+        q = Polygon(q.exterior, [h for h in q.interiors if Polygon(h).area > .5])
+        try:
+            s = _one(_slab(ln(q.exterior), [ln(r) for r in q.interiors], -t / 2, t / 2))
+            if good(s):
+                return s
+        except Exception:
+            pass
+    raise ValueError("the exact CAD solid could not be made")
+
+
 def _key(c, by):
     f = lambda q: {k: q.get(k) for k in ("type", "path", "section", "outline", "holes", "thickness", "mitres")}
     rel = [(f(by[j]), [a - b for a, b in zip(by[j]["position"], c["position"])], by[j]["rotation"], c["rotation"])
@@ -134,7 +175,7 @@ def solid(c, by):
         return _cache[k]
     if c["type"] == "sheet":
         t = c["thickness"]
-        res = [_one(_slab(c["outline"], [h["path"] for h in c["holes"]], -t / 2, t / 2))]
+        res = [_sheet_solid(c, t)]
     else:
         a = _raw(c)
         for m in c.get("mitres", []):
@@ -182,7 +223,54 @@ def mesh(c, by, tol=0.25, ang=0.18):
     return _meshes[k]
 
 
+def sheet_polygon(c, tol=.15):
+    """Flat outline of a sheet with its cutouts, in the component's own axes."""
+    def ring(path):
+        q = points(path, tol)
+        P = Polygon(q)
+        if not P.is_valid:                                    # two arcs can cross by a hair where they meet in a point
+            g = max(getattr(P.buffer(0), "geoms", [P.buffer(0)]), key=lambda k: k.area)
+            if abs(g.area - P.area) < .002 * P.area:
+                return np.asarray(g.exterior.coords)
+        return q
+    return Polygon(ring(c["outline"]), [ring(h["path"]) for h in c["holes"]])
+
+
+def _sheet_mesh(c, tol):
+    """A flat sheet is a drawing pushed to a thickness: made directly, which stays fast with thousands of
+    cutouts. The exact CAD solid (true arcs) is only built when a joint or a STEP file needs it."""
+    P = sheet_polygon(c, tol)
+    if not P.is_valid or P.area <= 0:
+        raise ValueError("its cutouts touch or cross each other")
+    t = c["thickness"] / 2
+    tri = shapely.get_coordinates(shapely.constrained_delaunay_triangles(P)).reshape(-1, 4, 2)[:, :3]
+    a = np.cross(np.c_[tri[:, 1] - tri[:, 0], np.zeros(len(tri))], np.c_[tri[:, 2] - tri[:, 0], np.zeros(len(tri))])[:, 2]
+    tri[a < 0] = tri[a < 0][:, ::-1]
+    up = np.concatenate([tri, np.full((*tri.shape[:2], 1), t)], 2)
+    dn = np.concatenate([tri[:, ::-1], np.full((*tri.shape[:2], 1), -t)], 2)
+    wall = []
+    P = shapely.geometry.polygon.orient(P)
+    for r in (P.exterior, *P.interiors):
+        q = np.asarray(r.coords)
+        p0, p1 = q[:-1], q[1:]
+        lo = lambda p: np.c_[p, np.full(len(p), -t)]
+        hi = lambda p: np.c_[p, np.full(len(p), t)]
+        wall += [np.stack([lo(p0), lo(p1), hi(p1)], 1), np.stack([lo(p0), hi(p1), hi(p0)], 1)]
+    f = np.concatenate([up, dn, *wall])
+    v, ix = np.unique(np.round(f.reshape(-1, 3), 6), axis=0, return_inverse=True)
+    E = []
+    for path in [c["outline"], *[h["path"] for h in c["holes"]]]:
+        for s in path:
+            q = sample(s, tol)
+            E += [np.c_[q, np.full(len(q), t)], np.c_[q, np.full(len(q), -t)]]
+            if s["t"] != "C":
+                E.append(np.array([[*q[0], -t], [*q[0], t]]))
+    return dict(v=v, t=ix.reshape(-1, 3), edges=E, volume=float(P.area * 2 * t), lo=v.min(0), hi=v.max(0))
+
+
 def _mesh(c, by, tol, ang):
+    if c["type"] == "sheet":
+        return _sheet_mesh(c, min(tol, .2))
     V, T, E, n = [], [], [], 0
     vol, lo, hi = 0.0, np.full(3, 1e9), np.full(3, -1e9)
     for s in solid(c, by):

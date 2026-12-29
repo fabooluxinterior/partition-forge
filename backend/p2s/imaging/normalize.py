@@ -32,7 +32,7 @@ def _blockiness(g):
     return float((on.mean() + .05) / (off.mean() + .05))
 
 
-def limit_size(bgr, longest=1700, shortest=900):
+def limit_size(bgr, longest=1700, shortest=1300):
     """Work at the resolution the picture really has. Blurred or heavily compressed pictures hold less
     detail than their pixel count says; shrinking them removes noise and saves time, not information."""
     g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)

@@ -32,6 +32,6 @@ export const CLASS: Record<string, { label: string; color: string }> = {
   auto: { label: 'Frame or panel (automatic)', color: '#1f4fd8' }, frame: { label: 'Metal frame', color: '#1f4fd8' },
   cnc: { label: 'CNC cut panel', color: '#b4562a' }, glass: { label: 'Glass', color: '#0f93a8' },
   fluted_glass: { label: 'Fluted glass', color: '#12806b' }, metal_panel: { label: 'Metal sheet', color: '#6b5ea8' },
-  wood_panel: { label: 'Wood panel', color: '#8a5a1e' }, open: { label: 'Open (no material)', color: '#ffffff' },
+  wood_panel: { label: 'Wood panel', color: '#8a5a1e' }, stone_panel: { label: 'Stone / marble panel', color: '#6b7f8f' }, open: { label: 'Open (no material)', color: '#ffffff' },
   ignore: { label: 'Leave out', color: '#888888' },
 }
