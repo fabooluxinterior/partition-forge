@@ -5,7 +5,6 @@ import sys
 import zipfile
 from pathlib import Path
 import numpy as np
-import trimesh
 from ..cad import solids as S
 from ..cad.validate import _rot
 from ..vision.curves import sample, circle3
@@ -35,6 +34,7 @@ def _rgb(c):
 
 
 def glb(model):
+    import trimesh
     from trimesh.visual.material import PBRMaterial
     from trimesh.visual import TextureVisuals
     sc = trimesh.Scene()
@@ -81,6 +81,7 @@ def obj_zip(model, stem):
 
 
 def stl(model):
+    import trimesh
     ts = [trimesh.Trimesh(_world(c, m) @ ZUP.T, m["t"], process=False) for c, _, m, _ in _parts(model)]
     return trimesh.util.concatenate(ts).export(file_type="stl")
 
@@ -171,6 +172,7 @@ def _loop(path):
 
 def sketchup_data(model, name):
     """Neutral description the SketchUp extension turns into native groups and faces."""
+    import trimesh
     parts = []
     for c, nm, m, _ in _parts(model, hidden=True):
         T = np.eye(4)

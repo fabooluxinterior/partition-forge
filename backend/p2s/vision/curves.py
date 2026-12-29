@@ -5,7 +5,6 @@ A path is a list of primitives in millimetres:
 """
 import math
 import numpy as np
-from scipy.interpolate import CubicSpline, splprep, splev
 
 
 # ---------------------------------------------------------------- evaluate ---
@@ -20,6 +19,18 @@ def circle3(a, b, c):
     y = (s[0] * (c[0] - b[0]) + s[1] * (a[0] - c[0]) + s[2] * (b[0] - a[0])) / d
     o = np.array([x, y])
     return o, float(np.linalg.norm(a - o))
+
+
+def straighten(path):
+    """An "arc" through three points in line has no centre: it is a line."""
+    out = []
+    for s in path:
+        if s["t"] == "A":
+            c = circle3(*s["p"])
+            if c is None or c[1] > 400 * np.linalg.norm(np.subtract(s["p"][-1], s["p"][0])) + 1e-9:
+                s = {"t": "L", "p": [s["p"][0], s["p"][-1]]}
+        out.append(s)
+    return out
 
 
 def arc_angles(p):
@@ -40,10 +51,13 @@ def sample(pr, tol=0.25):
         if len(p) < 3:
             return p
         u = np.r_[0, np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))]
+        from scipy.interpolate import CubicSpline
         cs = CubicSpline(u, p)
         k = max(4, int(math.ceil(u[-1] / (len(p) - 1) / max(2.0, 8 * tol))))
         v = np.unique(np.concatenate([np.linspace(u[i], u[i + 1], min(k, 8) + 1) for i in range(len(u) - 1)]))
         return cs(v)
+    if pr["t"] == "A" and circle3(*pr["p"]) is None:
+        return np.array([pr["p"][0], pr["p"][-1]], float)
     if pr["t"] == "C":
         n = max(24, int(math.ceil(math.pi / math.acos(max(-1, 1 - tol / max(pr["r"], tol * 1.01))))))
         a = np.linspace(0, 2 * math.pi, n + 1)
@@ -62,6 +76,7 @@ def points(path, tol=0.25):
 
 
 def transform(path, f):
+    path = straighten(path)
     g = lambda q: [float(v) for v in f(np.asarray(q, float))]
     out = []
     for p in path:
@@ -108,6 +123,8 @@ def _mk_line(p):
 
 def _mk_arc(p):
     _, c, r = _arc_err(p)
+    if circle3(p[0], p[len(p) // 2], p[-1]) is None:
+        return _mk_line(p)
     on = lambda q: c + (q - c) / np.linalg.norm(q - c) * r
     return {"t": "A", "p": [on(p[0]), on(p[len(p) // 2]), on(p[-1])]}
 
@@ -116,6 +133,7 @@ def _mk_spline(p, tol):
     u = np.r_[0, np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))]
     if len(p) >= 6:
         try:
+            from scipy.interpolate import splev, splprep
             w = np.ones(len(p))
             w[[0, -1]] = 20
             tck, uu = splprep(p.T, u=u, w=w, s=len(p) * (0.35 * tol) ** 2)
@@ -202,8 +220,79 @@ def _isect(a, u, b, v):
     return a + np.linalg.solve(M, b - a)[0] * u
 
 
-def fit_closed(raw, px, tol=None):
+def straight_sides(raw, px, sides=10):
+    """Polygon corners when the outline is clearly straight-sided, ignoring nicks from glare or noise.
+    None when it is curved or irregular."""
+    import cv2
+    p = resample(raw, px)
+    c = (p / px).astype(np.float32)[:, None]
+    for eps in (2.0, 3.0, 4.5, 6.5):
+        a = cv2.approxPolyDP(c, eps, True)[:, 0].astype(float) * px
+        if len(a) < 3:
+            return None
+        if len(a) > 2 * sides:
+            continue
+        lines = []
+        for i in range(len(a)):
+            u, v = a[i], a[(i + 1) % len(a)]
+            n = np.linalg.norm(v - u)
+            if n < 5 * px:                                    # the side of a nick, not of the shape
+                continue
+            d = (v - u) / n
+            t, o = (p - u) @ d, (p - u) @ [-d[1], d[0]]
+            m = (t > min(.06 * n, 3 * px)) & (t < n - min(.06 * n, 3 * px)) & (np.abs(o) < (eps + 1) * px)
+            if m.sum() < 4:
+                continue
+            o0 = np.median(o[m])                              # most of the side decides where it runs
+            m &= np.abs(o - o0) < max(1.5 * px, .02 * n)
+            q = p[m]
+            for _ in range(4):
+                k = q.mean(0)
+                e = np.linalg.svd(q - k, full_matrices=False)[2][0]
+                r = np.abs((q - k) @ [-e[1], e[0]])
+                keep = r <= max(.4 * px, 1.6 * np.median(r))
+                if keep.all() or keep.sum() < 4:
+                    break
+                q = q[keep]
+            e = e if e @ d > 0 else -e
+            if lines and abs(lines[-1][1][0] * e[1] - lines[-1][1][1] * e[0]) < .06 and abs((k - lines[-1][0]) @ [-e[1], e[0]]) < 2.5 * px:
+                if n > lines[-1][2]:                          # two halves of one side
+                    lines[-1] = (k, e, n)
+                continue
+            lines.append((k, e, n))
+        if len(lines) > 3 and abs(lines[0][1][0] * lines[-1][1][1] - lines[0][1][1] * lines[-1][1][0]) < .06 \
+                and abs((lines[0][0] - lines[-1][0]) @ [-lines[0][1][1], lines[0][1][0]]) < 2.5 * px:
+            lines.pop(0 if lines[0][2] < lines[-1][2] else -1)
+        if not 3 <= len(lines) <= sides:
+            continue
+        v = [_isect(lines[i - 1][0], lines[i - 1][1], lines[i][0], lines[i][1]) for i in range(len(lines))]
+        if any(x is None for x in v):
+            continue
+        v = np.array(v)
+        w = np.roll(v, -1, axis=0) - v
+        n2 = np.maximum((w * w).sum(1), 1e-9)
+        t = np.clip(((p[:, None] - v[None]) * w[None]).sum(2) / n2, 0, 1)
+        d = np.linalg.norm(p[:, None] - v[None] - t[..., None] * w[None], axis=2).min(1)
+        if (d < 1.1 * px).mean() > .78 and d.max() < 16 * px and np.percentile(d, 92) < 6 * px:
+            return v
+    return None
+
+
+def fit_closed(raw, px, tol=None, clean=True):
     """Closed contour (mm) -> primitives. `px` is the size of one image pixel in mm."""
+    path = _fit_closed(raw, px, tol)
+    kinds = [s["t"] for s in path]
+    # an "arc" that bends less than a few pixels is a straight side with a flaw; a real one bends more
+    bend = [np.linalg.norm(np.array(s["p"][1]) - (np.array(s["p"][0]) + s["p"][2]) / 2) for s in path if s["t"] == "A"]
+    tidy = "S" not in kinds and len(path) <= 6 and all(b > 3 * px for b in bend)
+    if clean and tol is None and kinds[0] != "C" and not tidy:
+        v = straight_sides(raw, px)
+        if v is not None:
+            return _clean([{"t": "L", "p": [v[i], v[(i + 1) % len(v)]]} for i in range(len(v))], px)
+    return path
+
+
+def _fit_closed(raw, px, tol=None):
     tol = tol or 0.75 * px
     p = resample(raw, 0.5 * px)
     n = len(p)
@@ -287,5 +376,5 @@ def _clean(path, px):
                 P[i][0][ax] = P[i][-1][ax] = m
                 P[(i - 1) % n][-1][ax] = m
                 P[(i + 1) % n][0][ax] = m
-    return [{"t": s["t"], "p": [q.tolist() for q in p]} for s, p in zip(path, P)
-            if s["t"] != "L" or np.linalg.norm(p[0] - p[-1]) > 1e-6]
+    return straighten([{"t": s["t"], "p": [q.tolist() for q in p]} for s, p in zip(path, P)
+                       if s["t"] != "L" or np.linalg.norm(p[0] - p[-1]) > 1e-6])

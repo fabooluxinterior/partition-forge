@@ -8,9 +8,8 @@ import math
 import numpy as np, cv2
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
-from shapely import affinity
 from skimage.morphology import skeletonize
-from .curves import fit_circle, points, sample, arc_angles, fit_open
+from .curves import fit_circle, points, sample, fit_open
 
 ANG = math.radians
 
@@ -133,6 +132,41 @@ def _measure(poly, p, n, reach):
     return best
 
 
+def _segments(poly):
+    out = []
+    for ring in [poly.exterior, *poly.interiors]:
+        c = np.asarray(ring.coords)[:, :2]
+        out.append(np.stack([c[:-1], c[1:]], 1))
+    return np.concatenate(out)
+
+
+def _measure_many(seg, C, N, reach):
+    """_measure for many centre points at once. Returns left/right distances, NaN where outside."""
+    lo, hi = C.min(0) - reach, C.max(0) + reach
+    a, b = seg[:, 0], seg[:, 1]
+    k = np.all((np.maximum(a, b) >= lo) & (np.minimum(a, b) <= hi), axis=1)
+    a, d = a[k], (b - a)[k]
+    L, R = np.full(len(C), np.nan), np.full(len(C), np.nan)
+    if not len(a):
+        return L, R
+    for s in range(0, len(C), 64):
+        c, n = C[s:s + 64], N[s:s + 64]
+        w = a[None] - c[:, None]
+        det = n[:, None, 0] * -d[None, :, 1] + n[:, None, 1] * d[None, :, 0]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t = (w[..., 0] * -d[None, :, 1] + w[..., 1] * d[None, :, 0]) / det
+            u = (n[:, None, 0] * w[..., 1] - n[:, None, 1] * w[..., 0]) / det
+        ok = (np.abs(det) > 1e-12) & (u >= 0) & (u < 1)
+        t = np.where(ok, t, np.nan)
+        pos = np.where(t >= 0, t, np.inf)
+        neg = np.where(t < 0, t, -np.inf)
+        inside = (np.isfinite(pos).sum(1) % 2) == 1           # odd number of crossings ahead: inside the metal
+        r, l = pos.min(1), neg.max(1)
+        good = inside & (r < reach) & (l > -reach)
+        L[s:s + 64], R[s:s + 64] = np.where(good, l, np.nan), np.where(good, r, np.nan)
+    return L, R
+
+
 def _pieces(poly, px):
     """Clean centreline pieces with sub-pixel width, from the outline polygon."""
     x0, y0, x1, y1 = poly.bounds
@@ -195,29 +229,27 @@ def _split_bends(p, hw, px):
     return out
 
 
-def _refine(poly, p, hw, px):
+def _refine(seg, p, hw, px):
     """Move centreline points to the true middle and read the true width there."""
     q = _smooth(p, 7)
-    L = LineString(q)
-    trim = min(1.4 * hw, 0.3 * L.length)
-    n = int(np.clip((L.length - 2 * trim) / (1.5 * px), 5, 240))
-    u = np.linspace(trim, L.length - trim, n)
-    C, W = [], []
+    u = np.r_[0, np.cumsum(np.linalg.norm(np.diff(q, axis=0), axis=1))]
+    far = u[-1]
+    trim = min(1.4 * hw, 0.3 * far)
+    n = int(np.clip((far - 2 * trim) / (2 * px), 5, 160))
+    v = np.linspace(trim, far - trim, n)
     e = max(1.5 * px, 0.6 * hw)
-    for t in u:
-        c = np.array(L.interpolate(t).coords[0])
-        d = np.array(L.interpolate(min(t + e, L.length)).coords[0]) - np.array(L.interpolate(max(t - e, 0)).coords[0])
-        if np.linalg.norm(d) < 1e-9:
-            continue
-        d /= np.linalg.norm(d)
-        nrm = np.array([-d[1], d[0]])
-        r = _measure(poly, c, nrm, 4 * hw + 2 * px)
-        if r:
-            C.append(c + nrm * (r[0] + r[1]) / 2)
-            W.append(r[1] - r[0])
+    at = lambda t: np.c_[np.interp(t, u, q[:, 0]), np.interp(t, u, q[:, 1])]
+    C, D = at(v), at(np.minimum(v + e, far)) - at(np.maximum(v - e, 0))
+    m = np.linalg.norm(D, axis=1)
+    C, D = C[m > 1e-9], D[m > 1e-9] / m[m > 1e-9, None]
+    if len(C) < 3:
+        return None
+    nrm = np.c_[-D[:, 1], D[:, 0]]
+    l, r = _measure_many(seg, C, nrm, 4 * hw + 2 * px)
+    ok = np.isfinite(l) & np.isfinite(r)
+    C, W = C[ok] + nrm[ok] * ((l + r) / 2)[ok, None], (r - l)[ok]
     if len(W) < 3:
         return None
-    C, W = np.array(C), np.array(W)
     w = np.median(W)
     ok = np.abs(W - w) < max(0.12 * w, 1.2 * px)
     if ok.sum() < 3:
@@ -237,11 +269,13 @@ def looks_like_sheet(poly):
 def decompose(poly, px, box=None):
     """Polygon with holes (mm) -> list of Member, plus fit score 0..1."""
     raw = []
+    poly = poly.simplify(.03 * px)
+    seg = _segments(poly)
     for p, hw, loop, free in _pieces(poly, px):
         if loop:
             c, r = fit_circle(p)
             if np.abs(np.linalg.norm(p - c, axis=1) - r).max() < max(2.2 * px, 0.02 * r):
-                m = _refine(poly, p, hw, px)
+                m = _refine(seg, p, hw, px)
                 if m:
                     raw.append(Member("C", m[0], m[1]))
                     continue
@@ -252,7 +286,7 @@ def decompose(poly, px, box=None):
             k = int(np.abs(np.arctan2(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0], (a * b).sum(1))).argmax())
             p = np.r_[p[k:-1], p[:k + 1]]
         for q in _split_bends(p, hw, px):
-            m = _refine(poly, q, hw, px)
+            m = _refine(seg, q, hw, px)
             if not m:
                 continue
             C, w, cv = m

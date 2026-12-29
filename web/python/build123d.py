@@ -31,9 +31,9 @@ def _p(v): return _js([float(q) for q in Vector(v)])
 class Location:
     def __init__(s, pos=(0, 0, 0), rot=(0, 0, 0), m=None):
         if m is None:
-            from scipy.spatial.transform import Rotation
+            from p2s.cad.validate import _rot
             m = np.eye(4)
-            m[:3, :3] = Rotation.from_euler("XYZ", rot, degrees=True).as_matrix()
+            m[:3, :3] = _rot(rot)
             m[:3, 3] = list(Vector(pos))
         s.m = m
 

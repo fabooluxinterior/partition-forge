@@ -16,6 +16,8 @@ ROOT = Path(os.environ.get("P2S_ROOT", Path(__file__).resolve().parents[2]))
 DATA = ROOT / "data" / "projects"
 DATA.mkdir(parents=True, exist_ok=True)
 cad = threading.RLock()
+_lab = {}                                                     # last measured picture, so Generate does not repeat it
+FAST = [cv2.IMWRITE_PNG_COMPRESSION, 1]
 
 
 class Fail(Exception):
@@ -84,8 +86,10 @@ def _analyse(step, pid):
     s = read(d / "settings.json", {})
     an, ar = analyse.run(cv2.imread(str(d / "original.png")), step, **s)
     for k in ("work", "gray", "edges"):
-        cv2.imwrite(str(d / f"{k}.png"), ar[k])
-    cv2.imwrite(str(d / "mask.png"), ar["mask"].astype(np.uint8) * 255)
+        cv2.imwrite(str(d / f"{k}.png"), ar[k], FAST)
+    cv2.imwrite(str(d / "mask.png"), ar["mask"].astype(np.uint8) * 255, FAST)
+    _lab.clear()
+    _lab[pid] = ar["L"]
     an["stamp"] = time.time()
     write(d / "analysis.json", an)
     (d / "model.json").unlink(missing_ok=True)
@@ -109,7 +113,9 @@ def _generate(step, pid, w, h):
     an = read(d / "analysis.json")
     if not an:
         raise Fail("Analyse the picture first.")
-    L = N.lab(N.denoise(cv2.imread(str(d / "work.png"))))
+    L = _lab.get(pid)
+    if L is None:
+        L = _lab[pid] = N.lab(N.denoise(cv2.imread(str(d / "work.png"))))
     with cad:
         model = clean(reconstruct.build(an, L, w, h, step))
         if not model["components"]:

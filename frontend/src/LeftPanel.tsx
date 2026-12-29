@@ -37,7 +37,7 @@ function Engine() {
     <div className="mt-3" role="progressbar" aria-label="Loading the 3D engine" aria-valuenow={Math.round(e.progress * 100)}>
       <div className="flex justify-between"><span>Loading the 3D engine</span><span className="text-muted">{Math.round(e.progress * 100)}%</span></div>
       <div className="h-1.5 mt-1 bg-line rounded-full overflow-hidden"><div className="h-full bg-blue transition-[width]" style={{ width: `${e.progress * 100}%` }} /></div>
-      <p className="text-muted mt-1">About 80 MB on the first visit, then it starts from this browser. Your pictures never leave this device.</p>
+      <p className="text-muted mt-1">About 70 MB on the first visit, then it starts from this browser. Your pictures never leave this device.</p>
     </div>
   )
 }

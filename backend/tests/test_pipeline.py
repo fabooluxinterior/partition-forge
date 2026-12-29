@@ -5,7 +5,7 @@ import cv2, ezdxf, numpy as np, pytest, trimesh
 from shapely.geometry import Polygon, Point
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "backend"))
+sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "backend/tests")]
 from p2s import reconstruct                                    # noqa: E402
 from p2s.cad import validate, solids                           # noqa: E402
 from p2s.export import files                                   # noqa: E402
@@ -151,3 +151,26 @@ def test_sketchup_converter(name, tmp_path):
     for p in r["parts"]:
         assert abs(p["volume_mm3"] - want[p["name"]]["volume_mm3"]) / want[p["name"]]["volume_mm3"] < .01, p
         assert np.allclose(p["at_mm"], np.array(want[p["name"]]["transform"])[12:15], atol=1e-3)
+
+
+import hard_images                                             # noqa: E402
+HARD = hard_images.cases()
+
+
+@pytest.mark.parametrize("name", list(HARD))
+def test_difficult_pictures(name):
+    """Uneven light, glare, blur, noise, tiny and heavily compressed pictures must all give the right parts."""
+    im, openings = HARD[name]
+    an, ar = analyse.run(im, use_ai=False)
+    m = reconstruct.build(an, ar["L"], height=2400)
+    r = validate.run(m, an)
+    want = 2400 * dict(metal=1.0, glass=1.25, cnc=.5, slats=hard_images.W / hard_images.H)[name.split("_")[0]]
+    assert sum(q["kind"] == "cell" for q in an["regions"]) == openings
+    assert r["watertight"] == len(m["components"]) and not [i for i in r["issues"] if i["level"] == "error"]
+    assert r["match"]["iou"] > .98 and abs(m["width"] - want) < max(6, 2.5 * r["match"]["px_mm"])
+
+
+def test_flat_arc_is_a_line():
+    from p2s.vision.curves import sample, transform
+    a = [{"t": "A", "p": [[0, 0], [5, 0], [10, 0]]}]
+    assert len(sample(a[0])) == 2 and transform(a, lambda q: q)[0]["t"] == "L"

@@ -1,10 +1,11 @@
 """Steps 1-3 of the pipeline: photo in, classified regions with outlines out."""
 import cv2
 import numpy as np
-from scipy import ndimage as ndi
 from ..imaging import normalize as N, isolate as I
+from ..imaging.normalize import fill_holes
 from ..ai import models as ai
 from . import segment as S
+from .curves import straight_sides
 
 
 def _ellipse_fix(nodes):
@@ -29,12 +30,14 @@ def run(bgr, step=lambda *a: None, quad=None, straighten="auto", full_image=Fals
     warn = []
     step("Normalising image", .08)
     im, scale = N.limit_size(bgr)
+    im, tone = N.balance(im)
     if min(bgr.shape[:2]) < 500:
         warn.append("Small image: thin profiles and fine cutouts will be less accurate. Use 1500 px or more if you can.")
 
     step("Removing background", .2)
     mask = None
-    first = I.silhouette(im, full_image=full_image)
+    L = N.lab(N.denoise(im))
+    first = I.silhouette(im, full_image=full_image, L=L)
     if use_ai and first["confidence"] < .9 and not full_image and ai.available("sam2"):
         step("Isolating the partition with SAM 2", .28)
         h, w = im.shape[:2]
@@ -45,19 +48,20 @@ def run(bgr, step=lambda *a: None, quad=None, straighten="auto", full_image=Fals
         try:
             mask = ai.sam2_mask(im, box)
             if mask is not None:
-                first = I.silhouette(im, ai_mask=mask)
+                first = I.silhouette(im, ai_mask=mask, L=L)
         except Exception as e:
             warn.append(f"SAM 2 could not run ({type(e).__name__}); used the built-in method.")
     auto = I.auto_quad(first["mask"]) if not full_image else None
     q = np.asarray(quad, float) * scale if quad is not None else auto
 
     step("Straightening the view", .35)
-    work, sil, H, skew = im, first, np.eye(3), False
+    work, sil, skew = im, first, False
     if q is not None and straighten != "off" and (quad is not None or I.is_skewed(q)):
         skew = True
         asp = aspect or I.quad_aspect(I.order_quad(q), im.shape[:2])
-        work, H = I.rectify(im, q, aspect=asp)
-        sil = I.silhouette(work)
+        work, _ = I.rectify(im, q, aspect=asp)
+        L = N.lab(N.denoise(work))
+        sil = I.silhouette(work, L=L)
         if sil["confidence"] < .9 or quad is not None and first["confidence"] < .9:
             m = max(work.shape[:2]) * .05 / 1.1
             k = np.zeros(work.shape[:2], bool)
@@ -69,19 +73,18 @@ def run(bgr, step=lambda *a: None, quad=None, straighten="auto", full_image=Fals
                     "then use Detect again.")
 
     step("Separating components", .5)
-    L = N.lab(N.denoise(work))
     nodes = S.segment(L, sil["mask"], sil["bg"], strict=sil["method"] == "frame colour")
     if skew and aspect is None:
         k = _ellipse_fix(nodes)
         if k and abs(k - 1) > .002:
             step("Correcting proportions from round shapes", .6)
-            work, H = I.rectify(im, q, aspect=asp / k)
-            sil = I.silhouette(work) if sil["confidence"] >= .9 else sil
-            if sil["mask"].shape != work.shape[:2]:
-                sil["mask"] = cv2.resize(sil["mask"].astype(np.uint8), work.shape[1::-1], interpolation=0) > 0
-                sil["bg"] = I.Background(N.lab(N.denoise(work)))
-            L = N.lab(N.denoise(work))
-            nodes = S.segment(L, sil["mask"], sil["bg"], strict=sil["method"] == "frame colour")
+            # a new width is only a stretch: scale what was measured instead of measuring again
+            w2 = int(round(work.shape[1] / k))
+            f = w2 / work.shape[1]
+            work, L = cv2.resize(work, (w2, work.shape[0])), cv2.resize(L, (w2, L.shape[0]))
+            sil["mask"] = cv2.resize(sil["mask"].astype(np.uint8), (w2, L.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+            for d in nodes:
+                d["outline"] = d["outline"] * [f, 1]
         elif k is None:
             warn.append("The photo was taken at an angle. Width and height cannot both be read from it exactly: "
                         "enter both if you know them.")
@@ -90,7 +93,7 @@ def run(bgr, step=lambda *a: None, quad=None, straighten="auto", full_image=Fals
                          "'Partition fills the image'.")
 
     step("Tracing edges", .75)
-    gray = N.geometry_image(work)
+    gray = N.geometry_image(work, L)
     edges = N.edge_image(gray)
     depth = None
     if use_ai and ai.available("depth"):
@@ -122,21 +125,26 @@ def run(bgr, step=lambda *a: None, quad=None, straighten="auto", full_image=Fals
             cv2.fillPoly(m, [np.round(d["outline"]).astype(np.int32)], 1)
             d["depth_hint"] = float(np.median(depth[m > 0])) if m.any() else None
 
-    top = np.concatenate([d["outline"] for d in nodes if d["parent"] is None])
+    # overall size from the straight sides where there are any, so a nick or a halo does not count
+    top = []
+    for d in nodes:
+        if d["parent"] is None:
+            v = straight_sides(d["outline"], 1.0) if len(d["outline"]) > 40 else None
+            top.append(d["outline"] if v is None else v)
+    top = np.concatenate(top)
     b0, b1 = top.min(0), top.max(0)
     kinds = {d["cls"] for d in nodes}
     if "glass" in kinds and any(d["cls"] == "glass" and d["confidence"] < .5 for d in nodes):
         warn.append("Glass and empty openings look alike against this background. Check the coloured regions "
                     "and correct any that are wrong.")
-    inv = np.linalg.inv(H)
-    res = dict(size=[work.shape[1], work.shape[0]], bounds=[*b0.tolist(), *b1.tolist()],
+    res = dict(tone=tone, size=[work.shape[1], work.shape[0]], bounds=[*b0.tolist(), *b1.tolist()],
                method=sil["method"], confidence=sil["confidence"], straightened=skew, warnings=warn,
                quad=(I.order_quad(q) / scale).tolist() if q is not None else None,
                original_size=[bgr.shape[1], bgr.shape[0]], ai=ai.status(),
                regions=[dict(id=d["id"], kind=d["kind"], cls=d["cls"], confidence=d["confidence"], reason=d["reason"],
                              parent=d["parent"], depth_hint=d.get("depth_hint"), lab=[float(v) for v in d["lab"]],
                              outline=np.round(d["outline"], 3).tolist(), manual=d.get("manual", False)) for d in nodes])
-    return res, dict(work=work, gray=gray, edges=edges, mask=ndi.binary_fill_holes(sil["mask"]))
+    return res, dict(L=L, work=work, gray=gray, edges=edges, mask=fill_holes(sil["mask"]))
 
 
 def _mean_lab(L, o):

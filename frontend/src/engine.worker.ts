@@ -40,15 +40,16 @@ async function boot(root: string) {
   await useCache(man.version, man.files)
   const { loadPyodide } = await import(/* @vite-ignore */ base + 'engine/py/pyodide.mjs')
   const occ = fetch(occWasm).then((r) => r.arrayBuffer()).then((wasmBinary) => init({ wasmBinary, print: () => {} }))
-  py = await loadPyodide({ indexURL: base + 'engine/py/', stdout: () => {}, stderr: (s: string) => console.warn(s) })
-  await py.loadPackage(['numpy', 'scipy', 'opencv-python', 'scikit-image', 'shapely', 'fonttools', 'pyparsing', 'typing-extensions'], { messageCallback() {} })
+  py = await loadPyodide({ indexURL: base + 'engine/py/', packages: [], stdout: () => {}, stderr: (s: string) => console.warn(s) })
+  const pack = fetch(base + 'engine/site.zip').then((r) => r.arrayBuffer())
   py.registerJsModule('occ_kernel', makeKernel(await occ))
-  py.unpackArchive(await (await fetch(base + 'engine/app.zip')).arrayBuffer(), 'zip', { extractDir: '/app' })
+  py.unpackArchive(await pack, 'zip', { extractDir: '/app' })
   py.FS.mkdirTree('/app/data')
   try { py.FS.mount(py.FS.filesystems.IDBFS, {}, '/app/data'); await sync(true) } catch { /* private window: work without saving */ }
   py.runPython(`import os, sys\nos.environ['P2S_ROOT'] = '/app'\nsys.path.insert(0, '/app')`)
   web = py.pyimport('web')
   say({ type: 'ready' })
+  web.warm()
 }
 const sync = (load: boolean) => new Promise<void>((ok, no) => py.FS.syncfs(load, (e: unknown) => (e ? no(e) : ok())))
 

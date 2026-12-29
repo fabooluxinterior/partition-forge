@@ -6,7 +6,7 @@ Turns a picture of a metal, glass or CNC partition into separate, editable 3D so
 
 There are two versions with the same geometry engine:
 
-- **Web:** runs inside the browser, on the visitor's own computer. No server and no uploads. Projects are saved in that browser only. The first visit downloads about 80 MB.
+- **Web:** runs inside the browser, on the visitor's own computer. No server and no uploads. Projects are saved in that browser only. The first visit downloads about 70 MB.
 - **Desktop:** runs on your PC. Faster, saves .skp automatically when SketchUp is installed, and can use the optional AI models.
 
 ## Start the desktop version (Windows)

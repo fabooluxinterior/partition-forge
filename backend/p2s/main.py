@@ -97,7 +97,7 @@ async def create(file: UploadFile = File(None), sample: str = Form(None)):
     pid = uuid.uuid4().hex[:12]
     d = DATA / pid
     d.mkdir()
-    cv2.imwrite(str(d / "original.png"), im)
+    cv2.imwrite(str(d / "original.png"), im, [16, 1])
     write(d / "meta.json", dict(id=pid, name=name[:80], created=time.time(), updated=time.time()))
     write(d / "settings.json", {})
     return dict(id=pid, name=name, **start(_analyse, pid))

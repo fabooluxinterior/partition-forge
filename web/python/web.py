@@ -9,6 +9,13 @@ from p2s import service as S
 from p2s.cad import validate
 
 
+def warm():
+    """Load what the export step needs while the user is still choosing a picture."""
+    import scipy.interpolate                                  # noqa: F401
+    import trimesh                                            # noqa: F401
+    import ezdxf                                              # noqa: F401
+
+
 def _step(js):
     return (lambda stage, p: js(stage, float(p))) if js else (lambda *a: None)
 
@@ -28,7 +35,7 @@ def create(name, raw):
     pid = uuid.uuid4().hex[:12]
     d = S.DATA / pid
     d.mkdir(parents=True)
-    S.cv2.imwrite(str(d / "original.png"), im)
+    S.cv2.imwrite(str(d / "original.png"), im, [16, 1])
     S.write(d / "meta.json", dict(id=pid, name=name[:80], created=time.time(), updated=time.time()))
     S.write(d / "settings.json", {})
     return dict(id=pid, name=name[:80])

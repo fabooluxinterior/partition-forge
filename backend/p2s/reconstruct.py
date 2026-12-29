@@ -4,13 +4,14 @@ Model axes: x across, y up, z towards the viewer. Origin: centre of the base lin
 """
 import itertools
 import numpy as np
-from shapely.geometry import Polygon, Point
+from shapely.geometry import Polygon
 from shapely.ops import unary_union
-import trimesh
 from .cad import solids
 from .vision import members as M
 from .vision.curves import fit_closed, points, transform
-from .vision.materials import material, is_round
+from .imaging.normalize import true_colour
+from .vision import materials
+from .vision.materials import is_round
 
 BOX_DEPTHS = [12, 15, 20, 25, 30, 40, 50, 60, 75, 80, 100, 120, 150]
 
@@ -43,12 +44,21 @@ def _near(v, opts):
     return float(min(opts, key=lambda o: abs(o - v)))
 
 
+def _try(f, *a):
+    try:
+        return f(*a)
+    except Exception as e:                                    # treat it as a cut sheet instead
+        print(f"profile search stopped: {type(e).__name__}: {e}")
+        return [], 0.0
+
+
 def _safe_fit(raw, px, tol=None):
     """Curve fit, but never at the cost of the shape: fall back to the traced points."""
     raw = np.asarray(raw, float)
     path = fit_closed(raw, px, tol)
     a, b = Polygon(raw).buffer(0), Polygon(points(path, .3))
-    if b.is_valid and a.symmetric_difference(b).area < max(.012 * a.area, 2.5 * px * px + .25 * px * a.length):
+    share = .08 if len(path) <= 10 and all(q["t"] == "L" for q in path) else .02      # straight sides may cut off nicks
+    if b.is_valid and a.symmetric_difference(b).area < max(share * a.area, 2.5 * px * px + .4 * px * a.length):
         return path
     q = np.asarray(_main(a).simplify(.25 * px).exterior.coords)
     return [dict(t="L", p=[q[i].tolist(), q[i + 1].tolist()]) for i in range(len(q) - 1)]
@@ -63,7 +73,7 @@ def _closes(outline, holes, t):
     c = dict(id="t", type="sheet", outline=outline, holes=holes, thickness=t, position=[0, 0, 0], rotation=[0, 0, 0])
     try:
         m = solids.mesh(c, {})
-        return trimesh.Trimesh(np.round(m["v"], 4), m["t"]).is_watertight and solids.solid(c, {})[0].is_valid
+        return solids.closed(m) and solids.solid(c, {})[0].is_valid
     except Exception:
         return False
 
@@ -81,8 +91,11 @@ def build(an, L, width=None, height=None, step=lambda *a: None):
     mm = lambda o: np.c_[(np.asarray(o)[:, 0] - (x0 + x1) / 2) * sx, (y1 - np.asarray(o)[:, 1]) * sy]
     R = {r["id"]: r for r in an["regions"]}
     kids = {k: [r for r in R.values() if r["parent"] == k] for k in [None, *R]}
-    comps, notes, ids = [], [], itertools.count(1)
+    comps, notes, ids, polys = [], [], itertools.count(1), {}
     wall_h = (y1 - y0) * sy
+
+    def material(kind, lab):
+        return materials.material(kind, true_colour(lab, an.get("tone")))
 
     def add(name, cat, group, **k):
         c = dict(id=f"c{next(ids)}", name=name, category=cat, group=group, rotation=[0, 0, 0], visible=True,
@@ -104,7 +117,9 @@ def build(an, L, width=None, height=None, step=lambda *a: None):
                    estimated=dict(thickness=why, depth_position="assumed centred on the frame"))
 
     def to_poly(r):
-        return Polygon(mm(r["outline"])).buffer(0)
+        if r["id"] not in polys:
+            polys[r["id"]] = _main(Polygon(mm(r["outline"])))
+        return polys[r["id"]]
 
     def infill(r, opening, z=0.0):
         """Glass or solid sheet filling one opening."""
@@ -127,6 +142,9 @@ def build(an, L, width=None, height=None, step=lambda *a: None):
                 return
             gap = 3.0 if min(poly.bounds[2] - poly.bounds[0], poly.bounds[3] - poly.bounds[1]) > 60 else 1.0
             inner = _main(poly.buffer(-gap, join_style="mitre"))
+            if inner.is_empty or inner.area < .3 * poly.area:  # sliver: no room for a gasket
+                sheet(nm, "glass", "Glass panels", fit(poly), [], t, why, mat, r, z)
+                return
             pane = fit(inner)
             sheet(nm, "glass", "Glass panels", pane, [], t, why, mat, r, z)
             g = sheet(f"Glazing gasket {n}", "gasket", "Glazing gaskets", fit(poly), [pane], t + 6,
@@ -149,7 +167,7 @@ def build(an, L, width=None, height=None, step=lambda *a: None):
         solid = _main(solid)
         want, mem, score = r["cls"], [], 0.0
         if want != "cnc" and (want == "frame" or not M.looks_like_sheet(solid)):
-            mem, score = M.decompose(solid, px, None if r["parent"] else (-(x1 - x0) * sx / 2, 0.0, (x1 - x0) * sx / 2, wall_h))
+            mem, score = _try(M.decompose, solid, px, None if r["parent"] else (-(x1 - x0) * sx / 2, 0.0, (x1 - x0) * sx / 2, wall_h))
             if want != "frame" and (score < .82 or len(mem) > 160):
                 mem = []
             if mem and score < .95:
@@ -163,17 +181,28 @@ def build(an, L, width=None, height=None, step=lambda *a: None):
                 best = max(opens, key=lambda o: o.intersection(p).area, default=None)
                 ok = best is not None and best.intersection(p).area > .85 * p.union(best).area
                 if c["kind"] == "structure":
-                    structure(c, best if ok else None, depth + 1)
+                    guard(structure, c, best if ok else None, depth + 1)
                 else:
-                    infill(c, best if ok else None)
+                    guard(infill, c, best if ok else None)
             return
         # a cut sheet: keep every contour exactly as traced
         n = sum(c["category"] == "cnc" for c in comps) + 1
         cut = [c for c in ch if c["kind"] == "cell" and c["cls"] != "ignore" or c["kind"] == "structure"]
         holes = [_safe_fit(mm(c["outline"]), px) for c in cut]
         out = _safe_fit(np.asarray(opening.exterior.coords), 1.0, .12) if opening is not None else _safe_fit(mm(r["outline"]), px)
+        if r["parent"] is None and len(kids[None]) == 1 and out[0]["t"] != "C":
+            bx = np.array([-(x1 - x0) * sx / 2, 0.0]), np.array([(x1 - x0) * sx / 2, wall_h])
+
+            def snap(q):                                      # outer edges land exactly on the size entered
+                q = np.asarray(q, float).copy()
+                for a in (0, 1):
+                    for e in (bx[0][a], bx[1][a]):
+                        if abs(q[a] - e) < 2.5 * px:
+                            q[a] = e
+                return q.tolist()
+            out = [{**s, "p": [snap(q) if k in (0, len(s["p"]) - 1) or s["t"] == "L" else q for k, q in enumerate(s["p"])]} for s in out]
         lab = r["lab"]
-        chroma, hue = np.hypot(lab[1], lab[2]), np.degrees(np.arctan2(lab[2], lab[1])) % 360
+        chroma = np.hypot(lab[1], lab[2])
         pale = lab[0] > 80 and chroma < 14
         t, why = (12, "typical for a painted MDF jali") if pale else (3, "typical laser-cut metal sheet")
         s = sheet(f"CNC panel {n}" if holes else f"Panel {n}", "cnc" if holes else "panel",
@@ -182,9 +211,9 @@ def build(an, L, width=None, height=None, step=lambda *a: None):
         s["confidence"] = .9
         for c in cut:                                         # backing glass etc. behind the cutouts
             if c["kind"] == "structure":
-                structure(c, None, depth + 1)
+                guard(structure, c, None, depth + 1)
             elif c["cls"] not in ("open", "ignore") and to_poly(c).area > 0.02 * poly.area:
-                infill(c, None)
+                guard(infill, c, None)
 
     def frame(r, mem, score, poly):
         bx0, by0, bx1, by1 = poly.bounds
@@ -258,9 +287,19 @@ def build(an, L, width=None, height=None, step=lambda *a: None):
         for m in mem:
             of[id(m)]["joins"] = [of[id(j)]["id"] for j in m.joins if id(j) in of]
 
+    def guard(f, r, *a):
+        n = len(comps)
+        try:
+            f(r, *a)
+        except Exception as e:
+            print(f"region {r['id']} skipped: {type(e).__name__}: {e}")
+            if len(comps) == n:
+                notes.append("One small area could not be built and was left out. Compare the model with the picture overlay.")
+
     for i, r in enumerate(kids[None]):
         step(f"Building part {i + 1} of {len(kids[None])}", .1 + .5 * i / len(kids[None]))
-        structure(r, None, 0) if r["kind"] == "structure" else infill(r, None)
+        guard(structure if r["kind"] == "structure" else infill, r, *((None, 0) if r["kind"] == "structure" else (None,)))
+    notes[:] = list(dict.fromkeys(notes))
     depths = [r["depth_hint"] for r in R.values() if r.get("depth_hint") is not None]
     if depths:
         for c in comps:

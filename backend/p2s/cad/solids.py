@@ -4,7 +4,7 @@ import math
 from collections import OrderedDict
 import numpy as np
 from build123d import (Axis, Edge, Face, Location, Plane, Pos, Solid, Vector, Wire)
-from ..vision.curves import sample, arc_angles, points
+from ..vision.curves import sample, arc_angles
 
 BIG = 5000.0
 _cache = OrderedDict()
@@ -155,8 +155,34 @@ def solid(c, by):
     return res
 
 
+_meshes = OrderedDict()
+
+
+def closed(m):
+    """Every edge shared by exactly two triangles."""
+    if "closed" not in m:
+        q = np.round(m["v"], 4)
+        _, ix = np.unique(q, axis=0, return_inverse=True)
+        t = ix.ravel()[m["t"]]
+        t = t[(t[:, 0] != t[:, 1]) & (t[:, 1] != t[:, 2]) & (t[:, 2] != t[:, 0])]
+        e = np.sort(np.concatenate([t[:, :2], t[:, 1:], t[:, ::2]]), axis=1)
+        k = e[:, 0].astype(np.int64) * (len(q) + 1) + e[:, 1]
+        m["closed"] = bool(len(k)) and bool((np.unique(k, return_counts=True)[1] == 2).all())
+    return m["closed"]
+
+
 def mesh(c, by, tol=0.25, ang=0.18):
-    """Triangles plus true CAD edges for display, in the component's own axes."""
+    """Triangles plus true CAD edges for display, in the component's own axes. Remembered until the part changes."""
+    k = (_key(c, by), tol, ang)
+    if k not in _meshes:
+        _meshes[k] = _mesh(c, by, tol, ang)
+        while len(_meshes) > 600:
+            _meshes.popitem(last=False)
+    _meshes.move_to_end(k)
+    return _meshes[k]
+
+
+def _mesh(c, by, tol, ang):
     V, T, E, n = [], [], [], 0
     vol, lo, hi = 0.0, np.full(3, 1e9), np.full(3, -1e9)
     for s in solid(c, by):

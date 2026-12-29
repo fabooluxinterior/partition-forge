@@ -2,7 +2,17 @@
 import cv2
 import numpy as np
 from scipy import ndimage as ndi
-from .normalize import lab, denoise
+from .normalize import lab, denoise, fill_holes
+
+
+def _len(d):
+    return np.sqrt(np.einsum("...i,...i->...", d, d))
+
+
+def _gradient(L):
+    g = cv2.GaussianBlur(L, (0, 0), 1.0)
+    gx, gy = cv2.Sobel(g, cv2.CV_32F, 1, 0, scale=.125), cv2.Sobel(g, cv2.CV_32F, 0, 1, scale=.125)
+    return np.sqrt(np.einsum("...i,...i->...", gx, gx) + np.einsum("...i,...i->...", gy, gy))
 
 
 class Background:
@@ -18,6 +28,9 @@ class Background:
         px = L[m]
         A = self._basis(xx / w, yy / h)
         W = np.ones(len(px))
+        k = max(1, len(px) // 6000)
+        px, A = px[::k], A[::k]
+        W = W[::k]
         for _ in range(8):                                   # robust fit
             c = np.linalg.lstsq(A * W[:, None], px * W[:, None], rcond=None)[0]
             r = np.linalg.norm(px - A @ c, axis=1)
@@ -38,13 +51,17 @@ class Background:
 
     def surface(self):
         h, w = self.shape
-        yy, xx = np.mgrid[0:h, 0:w]
-        return (self._basis(xx / w, yy / h) @ self.coef).astype(np.float32)
+        if getattr(self, "_s", None) is None:                 # smooth: work it out small, then enlarge
+            yy, xx = np.mgrid[0:65, 0:65] / 64.0
+            s = (self._basis(xx, yy) @ self.coef).astype(np.float32)
+            mx, my = np.meshgrid(np.arange(w, dtype=np.float32) * 64 / w, np.arange(h, dtype=np.float32) * 64 / h)
+            self._s = cv2.remap(s, mx, my, cv2.INTER_LINEAR)
+        return self._s
 
     def distance(self, L):
         if self.centres is None:
-            return np.linalg.norm(L - self.surface(), axis=2)
-        return np.min([np.linalg.norm(L - c, axis=2) for c in self.centres], axis=0)
+            return _len(L - self.surface())
+        return np.min([_len(L - np.float32(c)) for c in self.centres], axis=0)
 
 
 def _keep_main(mask, frac=0.012):
@@ -57,9 +74,9 @@ def _keep_main(mask, frac=0.012):
     return np.isin(lb, keep)
 
 
-def silhouette(bgr, ai_mask=None, full_image=False):
+def silhouette(bgr, ai_mask=None, full_image=False, L=None):
     """Returns dict(mask=foreground incl. see-through holes as False, bg, method, confidence)."""
-    L = lab(denoise(bgr))
+    L = lab(denoise(bgr)) if L is None else L
     h, w = L.shape[:2]
     bg = Background(L)
     if full_image:
@@ -68,15 +85,58 @@ def silhouette(bgr, ai_mask=None, full_image=False):
         return dict(mask=_keep_main(ai_mask.astype(bool)), bg=bg, method="SAM 2", confidence=0.85)
     D = bg.distance(L)
     thr = max(9.0, 3.2 * bg.noise)
-    fg = _keep_main(ndi.binary_opening(D > thr, iterations=1))
-    cover = ndi.binary_fill_holes(fg).mean()
+    fg = cv2.morphologyEx((D > thr).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) > 0
+    if bg.uniform and fg.any():                               # halo and compression ripples round the outline
+        firm = _keep_main(D > max(thr, .3 * float(np.median(D[fg][::7]))))
+        fg = fg & fill_holes(firm)
+    if bg.uniform and fg.any():                               # lamp glow on the wall has no edge where it starts
+        strong = float(np.median(D[fg][::7]))
+        gr = _gradient(L)
+        flat = ((gr < max(1.2, 4 * float(np.median(gr[::3, ::3])))) & (D < .45 * strong)).astype(np.uint8)
+        n, lb = cv2.connectedComponents(flat, connectivity=4)
+        body = fill_holes(fg)
+        out = np.zeros(n, bool)
+        out[np.unique(lb[~body])] = True
+        out[0] = False
+        glow = cv2.dilate((out[lb] & fg).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        glow &= D < .6 * strong
+        if .004 < glow.sum() / fg.sum() < .8:
+            fg = cv2.morphologyEx((fg & ~glow).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) > 0
+    if bg.uniform:                                            # parts that nearly match the wall, joined to parts that do not
+        weak = cv2.morphologyEx((D > max(4.5, 2.0 * bg.noise)).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        body = fill_holes(fg)
+        extra = (weak > 0) & ~body
+        n, lb, st, _ = cv2.connectedComponentsWithStats(extra.astype(np.uint8), connectivity=4)
+        if n > 1:                                             # keep only patches that end on a real edge, not a glow
+            near = cv2.dilate((gr > max(1.6, 4 * np.median(gr[::3, ::3]), 1.5 * bg.noise)).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+            out = extra & (cv2.erode((extra | body).astype(np.uint8), np.ones((3, 3), np.uint8)) == 0)
+            tot, hit = np.bincount(lb[out], minlength=n), np.bincount(lb[out & near], minlength=n)
+            thick = np.bincount(lb[cv2.erode(extra.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0], minlength=n)
+            ok = (st[:, 4] > 150) & (thick > .15 * st[:, 4]) & (hit > .85 * tot) & (st[:, 4] < .4 * body.sum())
+            ok[0] = False
+            fg = fg | ok[lb]
+    fg = _keep_main(fg)
+    if bg.uniform and fg.any():                               # faint bumps on the outline are light on the wall; legs are not faint
+        body = fill_holes(fg)
+        k = max(9, int(.05 * max(np.ptp(np.nonzero(body.any(1))[0]), np.ptp(np.nonzero(body.any(0))[0])))) | 1
+        bump = body & (cv2.morphologyEx(np.pad(body.astype(np.uint8), k), cv2.MORPH_OPEN, np.ones((k, k), np.uint8))[k:-k, k:-k] == 0)
+        n, lb, st, _ = cv2.connectedComponentsWithStats(bump.astype(np.uint8), connectivity=4)
+        strong = float(np.percentile(D[fg][::7], 88))
+        for i in range(1, min(n, 200)):
+            x, y, bw, bh, a = st[i]
+            if a > 60 and np.median(D[y:y + bh, x:x + bw][lb[y:y + bh, x:x + bw] == i]) < .5 * strong:
+                fg[y:y + bh, x:x + bw][lb[y:y + bh, x:x + bw] == i] = False
+        fg = _keep_main(fg)
+    if bg.uniform:
+        fg = _complete_rectangle(fg, L)
+    cover = fill_holes(fg).mean()
     if bg.uniform and 0.03 < cover < 0.97:
         # Tight crop: the "background" we sampled was really the frame itself
         ys, xs = np.nonzero(fg)
         marg = np.array([xs.min(), w - 1 - xs.max(), ys.min(), h - 1 - ys.max()], float)
         n = cv2.connectedComponents(fg.astype(np.uint8))[0] - 1
         if marg.max() < 0.07 * max(h, w) and marg.min() > 2 and marg.max() < 3 * marg.min() \
-                and _touches_border_uniform(L, bg) and np.median(L[~fg][:, 0]) < np.median(L[fg][:, 0]) - 12 and n >= 1:
+                and _touches_border_uniform(L, bg) and np.median(L[~fg][::7, 0]) < np.median(L[fg][::7, 0]) - 12 and n >= 1:
             return dict(mask=np.ones((h, w), bool), bg=bg, method="whole image (tight crop)", confidence=0.6)
         return dict(mask=fg, bg=bg, method="background colour", confidence=0.95)
     fr = _by_frame_colour(L)
@@ -101,6 +161,37 @@ def silhouette(bgr, ai_mask=None, full_image=False):
     return dict(mask=_keep_main(m), bg=bg, method="GrabCut estimate", confidence=0.35)
 
 
+def _complete_rectangle(fg, L):
+    """Glare can make part of a frame vanish into the wall. If the rest is clearly a rectangle and a
+    faint line still runs along the missing part, close the rectangle."""
+    body = fill_holes(fg)
+    ys, xs = np.nonzero(body.any(1))[0], np.nonzero(body.any(0))[0]
+    if not len(ys):
+        return fg
+    y0, y1, x0, x1 = ys[0], ys[-1], xs[0], xs[-1]
+    share = body[y0:y1 + 1, x0:x1 + 1].mean()
+    if not .6 < share < .985 or min(y1 - y0, x1 - x0) < 60:
+        return fg
+    gr = _gradient(L)
+    line = cv2.dilate((gr > max(.45, 3 * np.median(gr[::3, ::3]))).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    miss = seen = 0
+    for has, ln in ((body[y0:y0 + 5, x0:x1 + 1].any(0), line[max(y0 - 2, 0):y0 + 4, x0:x1 + 1].any(0)),
+                    (body[y1 - 4:y1 + 1, x0:x1 + 1].any(0), line[y1 - 3:y1 + 3, x0:x1 + 1].any(0)),
+                    (body[y0:y1 + 1, x0:x0 + 5].any(1), line[y0:y1 + 1, max(x0 - 2, 0):x0 + 4].any(1)),
+                    (body[y0:y1 + 1, x1 - 4:x1 + 1].any(1), line[y0:y1 + 1, x1 - 3:x1 + 3].any(1))):
+        if has.mean() < .35:
+            return fg
+        miss += (~has).sum()
+        seen += (~has & ln).sum()
+    if miss < 10 or seen < .7 * miss:
+        return fg
+    # the rim itself is enough: the inside is worked out from edges later
+    out = fg.copy()
+    out[y0:y0 + 3, x0:x1 + 1] = out[y1 - 2:y1 + 1, x0:x1 + 1] = True
+    out[y0:y1 + 1, x0:x0 + 3] = out[y0:y1 + 1, x1 - 2:x1 + 1] = True
+    return out
+
+
 def _by_frame_colour(L):
     """In a busy photo, look for one evenly coloured structure that encloses a large area."""
     h, w = L.shape[:2]
@@ -115,7 +206,7 @@ def _by_frame_colour(L):
                 continue
             if st[i, 0] < 2 and st[i, 0] + st[i, 2] > w - 3 and st[i, 1] < 2:
                 continue                                      # wall, ceiling or floor
-            f = ndi.binary_fill_holes(l2 == i)
+            f = fill_holes(l2 == i)
             ys, xs = np.nonzero(f)
             hull = cv2.contourArea(cv2.convexHull(np.c_[xs, ys].astype(np.int32)))
             solid = f.sum() / max(hull, 1)
@@ -162,7 +253,7 @@ def auto_quad(mask):
     if quad is None:
         return None
     # sub-pixel: refit each side to the outermost mask pixels along it
-    filled = ndi.binary_fill_holes(mask)
+    filled = fill_holes(mask)
     cs, _ = cv2.findContours(filled.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     cont = np.concatenate([c[:, 0] for c in cs]).astype(float)
     lines, bad = [], 0

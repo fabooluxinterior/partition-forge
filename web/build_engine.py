@@ -10,7 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC, OUT = Path(sys.argv[1]), ROOT / "frontend" / "public-web" / "engine"
 KEEP = ["numpy", "scipy", "opencv-python", "scikit-image", "shapely", "lazy-loader", "packaging", "pillow", "fonttools",
         "pyparsing", "typing-extensions", "networkx"]
-(OUT / "py").mkdir(parents=True, exist_ok=True)
+shutil.rmtree(OUT, ignore_errors=True)
+(OUT / "py").mkdir(parents=True)
 for f in ("pyodide.mjs", "pyodide.asm.mjs", "pyodide.asm.wasm", "python_stdlib.zip"):
     shutil.copy(SRC / f, OUT / "py" / f)
 lock = json.loads((SRC / "pyodide-lock.json").read_text())
@@ -46,6 +47,7 @@ with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
                     if not n.endswith((".so", ".pyd", ".pyx", ".c", ".cpp", "/")) and "addons/browser" not in n:
                         z.writestr(n, q.read(n))
 (OUT / "app.zip").write_bytes(b.getvalue())
+subprocess.run(["node", str(ROOT / "web" / "pack.mjs")], check=True)      # one small precompiled bundle instead of the wheels
 r = io.BytesIO()
 with zipfile.ZipFile(r, "w", zipfile.ZIP_DEFLATED) as z:
     d = ROOT / "sketchup_extension"
