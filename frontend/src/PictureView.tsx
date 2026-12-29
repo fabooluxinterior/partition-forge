@@ -44,7 +44,7 @@ export default function PictureView() {
   }
   return (
     <div className="h-full flex flex-col">
-      <div className="flex items-center gap-1 h-11 px-3 border-b border-line bg-panel/70 flex-wrap">
+      <div className="flex items-center gap-1 min-h-11 py-1.5 px-3 border-b border-line bg-panel/70 flex-wrap">
         {mode === 'regions' && <>
           {layers.map(([k, l]) => <button key={k} className="tool" aria-pressed={layer === k} onClick={() => setLayer(k)}>{l}</button>)}
           <span className="flex-1" />
